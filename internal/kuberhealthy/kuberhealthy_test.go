@@ -1117,3 +1117,107 @@ func TestScheduleChecksSingleRunRetriesAfterPodCreateRejection(t *testing.T) {
 	require.NoError(t, cl.List(context.Background(), pods))
 	require.Len(t, pods.Items, 1)
 }
+
+func TestScheduleChecksSingleRunAdoptsPersistedPodOnCreateTimeout(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-create-timeout")
+	check.Spec.SingleRun = true
+
+	createCalls := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					createCalls++
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("request timed out after persisting pod", 1)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	afterTimeout := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterTimeout))
+	require.NotEmpty(t, afterTimeout.CurrentUUID(), "persisted pod run claim must be preserved after create timeout")
+	require.NotZero(t, afterTimeout.Status.LastRunUnix)
+	firstUUID := afterTimeout.CurrentUUID()
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+	firstPodName := pods.Items[0].Name
+
+	// Subsequent scheduler passes must not create a second pod.
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+	require.NoError(t, cl.Get(context.Background(), nn, afterTimeout))
+	require.Equal(t, firstUUID, afterTimeout.CurrentUUID())
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+	require.Equal(t, firstPodName, pods.Items[0].Name)
+}
+
+func TestScheduleChecksSingleRunReconcilesPendingClaimAfterUncertainCreate(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-uncertain-reconcile")
+	check.Spec.SingleRun = true
+
+	createCalls := 0
+	failLookup := true
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					createCalls++
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("request timed out after persisting pod", 1)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod && failLookup {
+					return apierrors.NewServerTimeout(corev1.Resource("pods"), "get", 1)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	pending := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, pending))
+	require.NotEmpty(t, pending.CurrentUUID(), "uncertain create must preserve UUID claim")
+	require.Zero(t, pending.Status.LastRunUnix)
+	firstUUID := pending.CurrentUUID()
+
+	failLookup = false
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls, "reconciling existing pod by kh-run-uuid must not create a second pod")
+
+	reconciled := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, reconciled))
+	require.Equal(t, firstUUID, reconciled.CurrentUUID())
+	require.NotZero(t, reconciled.Status.LastRunUnix)
+}
