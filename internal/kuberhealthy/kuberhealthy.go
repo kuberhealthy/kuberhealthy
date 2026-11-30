@@ -2,6 +2,7 @@ package kuberhealthy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -457,9 +458,11 @@ func (kh *Kuberhealthy) scheduleChecks(ctx context.Context) time.Duration {
 		}
 
 		// Count checks that are due for scheduling.
+		err = kh.startScheduledCheck(&check)
+		if errors.Is(err, errSingleRunAlreadyExecuted) {
+			continue
+		}
 		dueChecks++
-
-		err = kh.StartCheck(&check)
 		if err != nil {
 			log.Errorf("failed to start check %s/%s: %v", check.Namespace, check.Name, err)
 			continue
@@ -582,6 +585,9 @@ func (kh *Kuberhealthy) startKHCheckWatch(ctx context.Context) {
 	go inf.Run(ctx.Done())
 }
 
+// errSingleRunAlreadyExecuted signals that a singleRunOnly check already ran and cannot start automatically again.
+var errSingleRunAlreadyExecuted = errors.New("single-run check already executed")
+
 // hasSingleRunExecuted reports whether a single-run HealthCheck has already started or finished an execution.
 func hasSingleRunExecuted(check *khapi.HealthCheck) bool {
 	if check == nil {
@@ -607,8 +613,8 @@ func (kh *Kuberhealthy) handleCreate(ctx context.Context, khc *khapi.HealthCheck
 		return
 	}
 
-	err = kh.StartCheck(khc)
-	if err != nil {
+	err = kh.startScheduledCheck(khc)
+	if err != nil && !errors.Is(err, errSingleRunAlreadyExecuted) {
 		log.Errorln("error:", err)
 	}
 }
@@ -925,11 +931,23 @@ func (kh *Kuberhealthy) ReleaseCheckStart(checkName types.NamespacedName) {
 	kh.finishStartCheck(checkName)
 }
 
+// startScheduledCheck starts a check from automatic scheduling or watch events, ensuring
+// persisted singleRunOnly history is checked when claiming the run UUID.
+func (kh *Kuberhealthy) startScheduledCheck(healthCheck *khapi.HealthCheck) error {
+	return kh.startCheck(healthCheck, true)
+}
+
 // StartCheck begins tracking and managing a HealthCheck whenever the controller observes a new resource.
 func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
-	log.Infoln("Starting healthcheck", healthCheck.GetNamespace(), healthCheck.GetName())
+	return kh.startCheck(healthCheck, false)
+}
+
+func (kh *Kuberhealthy) startCheck(healthCheck *khapi.HealthCheck, respectSingleRun bool) error {
 	if !kh.IsLeader() {
 		return fmt.Errorf("kuberhealthy instance is not leader")
+	}
+	if respectSingleRun && healthCheck.Spec.SingleRun && hasSingleRunExecuted(healthCheck) {
+		return errSingleRunAlreadyExecuted
 	}
 
 	ctx := kh.controllerContext()
@@ -945,11 +963,15 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 	}
 
 	// use CurrentUUID to signal the check is running
-	err := kh.setFreshUUID(checkName)
+	err := kh.claimCheckUUID(checkName, respectSingleRun)
 	if err != nil {
 		kh.finishStartCheck(checkName)
+		if errors.Is(err, errSingleRunAlreadyExecuted) {
+			return err
+		}
 		return fmt.Errorf("unable to set running UUID: %w", err)
 	}
+	log.Infoln("Starting healthcheck", healthCheck.GetNamespace(), healthCheck.GetName())
 
 	// record the start time so we can persist it once the pod exists
 	startTime := time.Now()
@@ -1601,6 +1623,12 @@ func (k *Kuberhealthy) clearUUID(checkName types.NamespacedName) error {
 
 // setFreshUUID generates a UUID and sets it on the check.
 func (k *Kuberhealthy) setFreshUUID(checkName types.NamespacedName) error {
+	return k.claimCheckUUID(checkName, false)
+}
+
+// claimCheckUUID generates a UUID and sets it on the check, aborting automatic starts
+// for singleRunOnly checks whose persisted status shows a run has already happened.
+func (k *Kuberhealthy) claimCheckUUID(checkName types.NamespacedName, respectSingleRun bool) error {
 	ctx := k.controllerContext()
 
 	// retry on conflict so a concurrent update to the check does not make
@@ -1610,6 +1638,9 @@ func (k *Kuberhealthy) setFreshUUID(checkName types.NamespacedName) error {
 		khCheck, err := k.readCheck(checkName)
 		if err != nil {
 			return fmt.Errorf("failed to get check: %w", err)
+		}
+		if respectSingleRun && khCheck.Spec.SingleRun && hasSingleRunExecuted(khCheck) {
+			return errSingleRunAlreadyExecuted
 		}
 
 		khCheck.SetCurrentUUID(uuid.NewString())

@@ -985,3 +985,83 @@ func TestHandleCreateSkipsAlreadyRunSingleRunCheckOnLeaderRestart(t *testing.T) 
 	require.NoError(t, cl.List(context.Background(), pods))
 	require.Len(t, pods.Items, 1)
 }
+
+func TestHandleCreateSkipsStalePreRunSnapshotAfterSingleRunCompletion(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-stale-add")
+	check.Spec.SingleRun = true
+	check.Finalizers = []string{khCheckFinalizer}
+	preRunSnapshot := check.DeepCopy()
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	// Run and complete the check via scheduleChecks before the queued informer Add arrives.
+	kh.scheduleChecks(context.Background())
+
+	nn := types.NamespacedName{Name: "single-run-stale-add", Namespace: "default"}
+	stored := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, stored))
+	require.NotEmpty(t, stored.CurrentUUID())
+
+	stored.Status.CurrentUUID = ""
+	stored.Status.SuccessCount = 1
+	stored.Status.LastOKUnix = time.Now().Unix()
+	require.NoError(t, cl.Status().Update(context.Background(), stored))
+	kh.finishStartCheck(nn)
+
+	// Replaying the pre-run Add snapshot must check persisted status when claiming the UUID.
+	kh.handleCreate(context.Background(), preRunSnapshot)
+
+	require.NoError(t, cl.Get(context.Background(), nn, stored))
+	require.Empty(t, stored.CurrentUUID(), "stale pre-run Add must not assign a second UUID after completion")
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+}
+
+func TestClaimCheckUUIDConflictRetryStopsWhenSingleRunExecuted(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-conflict")
+	check.Spec.SingleRun = true
+
+	updates := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				updates++
+				if updates == 1 {
+					// Simulate another writer persisting a completed run before returning a conflict.
+					stored := &khapi.HealthCheck{}
+					nn := types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}
+					if err := c.Get(ctx, nn, stored); err == nil {
+						stored.Status.LastRunUnix = time.Now().Unix()
+						stored.Status.SuccessCount = 1
+						_ = c.SubResource(subResourceName).Update(ctx, stored)
+					}
+					return apierrors.NewConflict(schema.GroupResource{Group: khapi.GroupVersion.Group, Resource: "healthchecks"}, obj.GetName(), errors.New("object was modified"))
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := New(context.Background(), cl)
+
+	nn := types.NamespacedName{Namespace: check.Namespace, Name: check.Name}
+	err := kh.claimCheckUUID(nn, true)
+	require.ErrorIs(t, err, errSingleRunAlreadyExecuted)
+	require.Equal(t, 1, updates)
+
+	fetched, err := kh.readCheck(nn)
+	require.NoError(t, err)
+	require.Empty(t, fetched.CurrentUUID())
+}
