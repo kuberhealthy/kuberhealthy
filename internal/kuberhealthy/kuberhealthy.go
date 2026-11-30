@@ -588,7 +588,9 @@ func (kh *Kuberhealthy) startKHCheckWatch(ctx context.Context) {
 // errSingleRunAlreadyExecuted signals that a singleRunOnly check already ran and cannot start automatically again.
 var errSingleRunAlreadyExecuted = errors.New("single-run check already executed")
 
-// hasSingleRunExecuted reports whether a single-run HealthCheck has already started or finished an execution.
+// hasSingleRunExecuted reports whether a single-run HealthCheck has already started or completed a run.
+// Pre-pod creation failures increment FailureCount while leaving LastRunUnix at 0, so they stay
+// eligible for retry until a pod or built-in run actually starts.
 func hasSingleRunExecuted(check *khapi.HealthCheck) bool {
 	if check == nil {
 		return false
@@ -596,9 +598,7 @@ func hasSingleRunExecuted(check *khapi.HealthCheck) bool {
 	return check.CurrentUUID() != "" ||
 		check.Status.LastRunUnix != 0 ||
 		check.Status.SuccessCount > 0 ||
-		check.Status.FailureCount > 0 ||
-		check.Status.LastOKUnix != 0 ||
-		check.Status.LastFailureUnix != 0
+		check.Status.LastOKUnix != 0
 }
 
 // handleCreate registers a finalizer on new checks and starts their initial run.

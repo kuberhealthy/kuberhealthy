@@ -902,6 +902,7 @@ func TestScheduleChecksSingleRunRunsOnceAndDoesNotReschedule(t *testing.T) {
 	failedSingle.Spec.SingleRun = true
 	failedSingle.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
 	failedSingle.Status.FailureCount = 1
+	failedSingle.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
 	failedSingle.Status.LastFailureUnix = time.Now().Add(-time.Hour).Unix()
 
 	periodicCheck := newStartGuardTestCheck("periodic-check")
@@ -1064,4 +1065,55 @@ func TestClaimCheckUUIDConflictRetryStopsWhenSingleRunExecuted(t *testing.T) {
 	fetched, err := kh.readCheck(nn)
 	require.NoError(t, err)
 	require.Empty(t, fetched.CurrentUUID())
+}
+
+func TestScheduleChecksSingleRunRetriesAfterPodCreateRejection(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-429-retry")
+	check.Spec.SingleRun = true
+
+	podCreates := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					podCreates++
+					if podCreates == 1 {
+						return apierrors.NewTooManyRequests("rate limited", 1)
+					}
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	afterRejection := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterRejection))
+	require.Empty(t, afterRejection.CurrentUUID())
+	require.Zero(t, afterRejection.Status.LastRunUnix)
+	require.Equal(t, 1, afterRejection.Status.FailureCount)
+	require.NotZero(t, afterRejection.Status.LastFailureUnix)
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Empty(t, pods.Items)
+
+	// The next scheduler pass must retry and create the first pod.
+	kh.scheduleChecks(context.Background())
+
+	afterRetry := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterRetry))
+	require.NotEmpty(t, afterRetry.CurrentUUID())
+	require.NotZero(t, afterRetry.Status.LastRunUnix)
+
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
 }
