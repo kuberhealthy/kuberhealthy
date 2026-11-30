@@ -434,6 +434,10 @@ func (kh *Kuberhealthy) scheduleChecks(ctx context.Context) time.Duration {
 		}
 		check.EnsureCreationTimestamp()
 
+		if check.Spec.SingleRun && hasSingleRunExecuted(&check) {
+			continue
+		}
+
 		lastStart := time.Unix(check.Status.LastRunUnix, 0)
 
 		// determine when this check should run next
@@ -461,7 +465,9 @@ func (kh *Kuberhealthy) scheduleChecks(ctx context.Context) time.Duration {
 			continue
 		}
 		started = true
-		nextDelay = minPositiveDuration(nextDelay, runInterval)
+		if !check.Spec.SingleRun {
+			nextDelay = minPositiveDuration(nextDelay, runInterval)
+		}
 	}
 
 	// Record scheduler metrics after evaluating the checks.
@@ -576,11 +582,28 @@ func (kh *Kuberhealthy) startKHCheckWatch(ctx context.Context) {
 	go inf.Run(ctx.Done())
 }
 
+// hasSingleRunExecuted reports whether a single-run HealthCheck has already started or finished an execution.
+func hasSingleRunExecuted(check *khapi.HealthCheck) bool {
+	if check == nil {
+		return false
+	}
+	return check.CurrentUUID() != "" ||
+		check.Status.LastRunUnix != 0 ||
+		check.Status.SuccessCount > 0 ||
+		check.Status.FailureCount > 0 ||
+		check.Status.LastOKUnix != 0 ||
+		check.Status.LastFailureUnix != 0
+}
+
 // handleCreate registers a finalizer on new checks and starts their initial run.
 func (kh *Kuberhealthy) handleCreate(ctx context.Context, khc *khapi.HealthCheck) {
 	err := kh.addFinalizer(ctx, khc)
 	if err != nil {
 		log.Errorln("error:", err)
+		return
+	}
+
+	if khc.Spec.SingleRun && hasSingleRunExecuted(khc) {
 		return
 	}
 

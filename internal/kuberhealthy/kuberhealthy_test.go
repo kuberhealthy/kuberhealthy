@@ -886,3 +886,102 @@ func TestWakeSchedulerRescansPendingTimer(t *testing.T) {
 		return fetched.CurrentUUID() != ""
 	}, 5*time.Second, 50*time.Millisecond)
 }
+
+func TestScheduleChecksSingleRunRunsOnceAndDoesNotReschedule(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	singleCheck := newStartGuardTestCheck("single-run-once")
+	singleCheck.Spec.SingleRun = true
+	singleCheck.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+
+	failedSingle := newStartGuardTestCheck("single-run-failed")
+	failedSingle.Spec.SingleRun = true
+	failedSingle.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+	failedSingle.Status.FailureCount = 1
+	failedSingle.Status.LastFailureUnix = time.Now().Add(-time.Hour).Unix()
+
+	periodicCheck := newStartGuardTestCheck("periodic-check")
+	periodicCheck.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+	periodicCheck.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(singleCheck, failedSingle, periodicCheck).WithStatusSubresource(singleCheck, failedSingle, periodicCheck).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+
+	fetchedSingle := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-once", Namespace: "default"}, fetchedSingle))
+	require.NotEmpty(t, fetchedSingle.CurrentUUID())
+	require.NotZero(t, fetchedSingle.Status.LastRunUnix)
+
+	fetchedFailedSingle := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-failed", Namespace: "default"}, fetchedFailedSingle))
+	require.Empty(t, fetchedFailedSingle.CurrentUUID())
+
+	fetchedPeriodic := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "periodic-check", Namespace: "default"}, fetchedPeriodic))
+	require.NotEmpty(t, fetchedPeriodic.CurrentUUID())
+
+	// Simulate the single-run check completing well before the next runInterval elapses.
+	fetchedSingle.Status.CurrentUUID = ""
+	fetchedSingle.Status.SuccessCount = 1
+	fetchedSingle.Status.LastOKUnix = time.Now().Add(-time.Hour).Unix()
+	fetchedSingle.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+	require.NoError(t, cl.Status().Update(context.Background(), fetchedSingle))
+	kh.finishStartCheck(types.NamespacedName{Name: "single-run-once", Namespace: "default"})
+
+	podsBefore := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), podsBefore))
+	require.Len(t, podsBefore.Items, 2)
+
+	kh.scheduleChecks(context.Background())
+
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-once", Namespace: "default"}, fetchedSingle))
+	require.Empty(t, fetchedSingle.CurrentUUID(), "completed singleRunOnly check must not be rescheduled")
+
+	podsAfter := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), podsAfter))
+	require.Len(t, podsAfter.Items, 2)
+}
+
+func TestHandleCreateSkipsAlreadyRunSingleRunCheckOnLeaderRestart(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	alreadyRan := newStartGuardTestCheck("single-run-finished")
+	alreadyRan.Spec.SingleRun = true
+	alreadyRan.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+	alreadyRan.Status.SuccessCount = 1
+
+	neverRan := newStartGuardTestCheck("single-run-fresh")
+	neverRan.Spec.SingleRun = true
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alreadyRan, neverRan).WithStatusSubresource(alreadyRan, neverRan).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.handleCreate(context.Background(), alreadyRan.DeepCopy())
+
+	fetchedAlready := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-finished", Namespace: "default"}, fetchedAlready))
+	require.Empty(t, fetchedAlready.CurrentUUID(), "already-executed singleRunOnly check must not restart on leader failover")
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Empty(t, pods.Items)
+
+	kh.handleCreate(context.Background(), neverRan.DeepCopy())
+
+	fetchedFresh := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-fresh", Namespace: "default"}, fetchedFresh))
+	require.NotEmpty(t, fetchedFresh.CurrentUUID())
+
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+}
