@@ -1042,8 +1042,12 @@ func setCheckStatus(c client.Client, report checkReport) error {
 	// Use the scheduler's timestamp when it is available for this run.
 	status := &khCheck.Status
 	receivedUnix := report.receivedAt.Unix()
-	if status.LastRunUnix > 0 && status.LastRunUnix <= receivedUnix {
-		startedAt := time.Unix(status.LastRunUnix, 0)
+	// Older controllers and CRDs only store the whole-second scheduler timestamp.
+	startedAt := time.Unix(status.LastRunUnix, 0)
+	if status.CurrentRunStartUnixMicro > 0 {
+		startedAt = time.UnixMicro(status.CurrentRunStartUnixMicro)
+	}
+	if startedAt.Unix() > 0 && !startedAt.After(report.receivedAt) {
 		status.LastRunDuration = report.receivedAt.Sub(startedAt)
 	}
 
@@ -1068,7 +1072,7 @@ func setCheckStatus(c client.Client, report checkReport) error {
 	}
 
 	if Globals.kh != nil {
-		Globals.kh.ReleaseCheckStart(nn)
+		Globals.kh.ReleaseCheckStart(nn, report.pod.UUID)
 	}
 
 	return nil
