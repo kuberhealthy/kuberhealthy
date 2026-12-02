@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/kuberhealthy/kuberhealthy/v3/internal/health"
 	khapi "github.com/kuberhealthy/kuberhealthy/v3/pkg/api"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -53,12 +56,17 @@ func TestStoreCheckStateRetriesOnConflict(t *testing.T) {
 			Name:      "conflict-check",
 			Namespace: "default",
 		},
+		Status: khapi.HealthCheckStatus{CurrentUUID: "active-run"},
 	}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 	cc := &conflictClient{Client: fakeClient}
 
-	status := &khapi.HealthCheckStatus{OK: true}
-	err = storeCheckState(cc, "conflict-check", "default", "", status)
+	report := checkReport{
+		pod:        PodReportInfo{Name: existing.Name, Namespace: existing.Namespace, UUID: existing.CurrentUUID()},
+		result:     health.Report{OK: true},
+		receivedAt: time.Now(),
+	}
+	err = storeCheckState(cc, report)
 	if err != nil {
 		t.Fatalf("storeCheckState returned error: %v", err)
 	}
@@ -74,6 +82,42 @@ func TestStoreCheckStateRetriesOnConflict(t *testing.T) {
 	if !updated.Status.OK {
 		t.Fatalf("expected status OK true, got false")
 	}
+}
+
+// TestStoreCheckStateRejectsReplacedRun verifies a conflict retry cannot overwrite a newer run.
+func TestStoreCheckStateRejectsReplacedRun(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	startedAt := time.Now().Add(-5 * time.Second)
+	check := &khapi.HealthCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "replaced-run", Namespace: "default"},
+		Status:     khapi.HealthCheckStatus{CurrentUUID: "old-uuid", LastRunUnix: startedAt.Unix()},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).Build()
+	key := client.ObjectKeyFromObject(check)
+	cc := &timeoutRaceClient{Client: cl}
+	cc.concurrent = func(c client.Client) error {
+		// Replace the run before the second attempt reads its status.
+		var latest khapi.HealthCheck
+		require.NoError(t, c.Get(t.Context(), key, &latest))
+		latest.SetCurrentUUID("new-uuid")
+		latest.Status.LastRunUnix = startedAt.Add(time.Second).Unix()
+		latest.Status.LastRunDuration = 42 * time.Second
+		return c.Status().Update(t.Context(), &latest)
+	}
+	report := checkReport{
+		pod:        PodReportInfo{Name: check.Name, Namespace: check.Namespace, UUID: check.CurrentUUID()},
+		result:     health.Report{OK: true},
+		receivedAt: time.Now(),
+	}
+
+	// The new run's UUID, counters, and duration must be left alone.
+	require.ErrorIs(t, storeCheckState(cc, report), errStaleReport)
+	var updated khapi.HealthCheck
+	require.NoError(t, cl.Get(t.Context(), key, &updated))
+	require.Equal(t, "new-uuid", updated.CurrentUUID())
+	require.Zero(t, updated.Status.SuccessCount)
+	require.Equal(t, 42*time.Second, updated.Status.LastRunDuration)
 }
 
 type failingClient struct {
@@ -117,11 +161,19 @@ func TestStoreCheckStateRetryLimits(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			existing := &khapi.HealthCheck{ObjectMeta: metav1.ObjectMeta{Name: "limit-check", Namespace: "default"}}
+			existing := &khapi.HealthCheck{
+				ObjectMeta: metav1.ObjectMeta{Name: "limit-check", Namespace: "default"},
+				Status:     khapi.HealthCheckStatus{CurrentUUID: "active-run"},
+			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 			fc := &failingClient{Client: fakeClient, err: tc.err}
 
-			err := storeCheckState(fc, "limit-check", "default", "", &khapi.HealthCheckStatus{OK: true})
+			report := checkReport{
+				pod:        PodReportInfo{Name: existing.Name, Namespace: existing.Namespace, UUID: existing.CurrentUUID()},
+				result:     health.Report{OK: true},
+				receivedAt: time.Now(),
+			}
+			err := storeCheckState(fc, report)
 			if err == nil {
 				t.Fatal("expected an error")
 			}
@@ -198,6 +250,12 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		t.Fatalf("failed to add scheme: %v", err)
 	}
 	nn := types.NamespacedName{Name: "stale-check", Namespace: "default"}
+	// Each report belongs to run-1, even if the stored check changes during a retry.
+	report := checkReport{
+		pod:        PodReportInfo{Name: nn.Name, Namespace: nn.Namespace, UUID: "run-1"},
+		result:     health.Report{OK: true},
+		receivedAt: time.Now(),
+	}
 	timeoutMessage := "check run run-1 timed out after 30s"
 
 	newCheck := func(currentUUID string) *khapi.HealthCheck {
@@ -227,7 +285,7 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 		rc := &timeoutRaceClient{Client: fakeClient, concurrent: failRun}
 
-		err := storeCheckState(rc, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		err := storeCheckState(rc, report)
 		if !errors.Is(err, errStaleReport) {
 			t.Fatalf("expected errStaleReport, got %v", err)
 		}
@@ -248,7 +306,9 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		existing := newCheck("run-2")
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 
-		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: false, Errors: []string{"late"}})
+		lateReport := report
+		lateReport.result = health.Report{OK: false, Errors: []string{"late"}}
+		err := storeCheckState(fakeClient, lateReport)
 		if !errors.Is(err, errStaleReport) {
 			t.Fatalf("expected errStaleReport, got %v", err)
 		}
@@ -268,7 +328,7 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 	t.Run("check deleted while the run was reporting", func(t *testing.T) {
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		err := storeCheckState(fakeClient, report)
 		if !errors.Is(err, errStaleReport) {
 			t.Fatalf("expected errStaleReport, got %v", err)
 		}
@@ -285,7 +345,7 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 		dc := &deleteBeforeUpdateClient{Client: fakeClient}
 
-		err := storeCheckState(dc, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		err := storeCheckState(dc, report)
 		if !errors.Is(err, errStaleReport) {
 			t.Fatalf("expected errStaleReport, got %v", err)
 		}
@@ -301,7 +361,7 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		existing := newCheck("run-1")
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 
-		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		err := storeCheckState(fakeClient, report)
 		if err != nil {
 			t.Fatalf("storeCheckState returned error: %v", err)
 		}

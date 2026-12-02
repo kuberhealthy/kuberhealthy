@@ -622,6 +622,13 @@ type PodReportInfo struct {
 	Namespace string
 }
 
+// checkReport carries the validated run identity, result, and server receipt time.
+type checkReport struct {
+	pod        PodReportInfo
+	result     health.Report
+	receivedAt time.Time
+}
+
 // function variables allow tests to stub dependencies
 var (
 	validateUsingRequestHeaderFunc = validateUsingRequestHeader
@@ -712,6 +719,9 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return nil
 	}
+
+	// Record when the report arrived, before Kubernetes API calls and retries.
+	receivedAt := time.Now()
 
 	// make a request ID for tracking this request
 	requestID := "web: " + uuid.New().String()
@@ -811,22 +821,9 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
-	// checkRunDuration := time.Duration(0).String()
-
-	// checkDetails := stateReflector.CurrentStatus().CheckDetails
-	// checkRunDuration = checkDetails[podReport.Namespace+"/"+podReport.Name].RunDuration
-
-	// create a details object from our incoming status report before storing it on the healthcheck status field
-	details := &khapi.HealthCheckStatus{}
-	details.Errors = state.Errors
-	details.OK = state.OK
-	// details.RunDuration = checkRunDuration
-	details.Namespace = podReport.Namespace
-	// clear the UUID so that the scheduler can start the next run
-	details.CurrentUUID = ""
-	// since the check is validated, we can proceed to update the status now
-	log.Println("webserver:", requestID, "Setting check with name", podReport.Name, "in namespace", podReport.Namespace, "to 'OK' state:", details.OK, "uuid", details.CurrentUUID)
-	err = storeCheckStateFunc(Globals.khClient, podReport.Name, podReport.Namespace, podReport.UUID, details)
+	// Store the report against the same run that was validated above.
+	report := checkReport{pod: podReport, result: state, receivedAt: receivedAt}
+	err = storeCheckStateFunc(Globals.khClient, report)
 	if errors.Is(err, errStaleReport) {
 		w.WriteHeader(http.StatusGone)
 		log.Println("webserver:", requestID, "Rejected report for a run that is no longer current for", podReport.Namespace, podReport.Name)
@@ -1033,125 +1030,70 @@ func findCheckByUUID(ctx context.Context, uuid string) (*khapi.HealthCheck, erro
 // for example because the run timed out or another report for it was already stored.
 var errStaleReport = errors.New("report is for a run that is no longer current")
 
-// storeCheckState stores the healthcheck status on its cluster CRD. When runUUID is set, the status is
-// only stored while that run is still the check's current run; otherwise errStaleReport is returned.
-func storeCheckState(c client.Client, checkName string, checkNamespace string, runUUID string, healthCheckStatus *khapi.HealthCheckStatus) error {
-	// ensure the CRD resource exists, but never recreate a check that was deleted while a run was reporting
-	if runUUID == "" {
-		err := ensureCheckResourceExists(c, checkName, checkNamespace)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Put the status on the CRD. Other writers (the controller, or another
-	// report for the same check) can update the object between our get and
-	// update, so setCheckStatus re-reads it and reapplies the change on a
-	// resource version conflict.
+// storeCheckState retries a check report when another writer changes the status.
+func storeCheckState(c client.Client, report checkReport) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		return setCheckStatus(c, checkName, checkNamespace, runUUID, healthCheckStatus)
+		return setCheckStatus(c, report)
 	})
 	if err != nil {
-		return fmt.Errorf("failed to update healthcheck status for check %s in namespace %s: %w", checkName, checkNamespace, err)
+		return fmt.Errorf("failed to update healthcheck status for %s/%s: %w", report.pod.Namespace, report.pod.Name, err)
 	}
 	return nil
 }
 
-// ensureCheckResourceExists ensures that the healthcheck resource exists so that status can be updated.
-func ensureCheckResourceExists(c client.Client, checkName string, checkNamespace string) error {
+// setCheckStatus records the report and its duration in a single status update.
+func setCheckStatus(c client.Client, report checkReport) error {
 	if c == nil {
 		return fmt.Errorf("kubernetes client not initialized")
 	}
 
+	// Re-read and verify the run on every update attempt, including after a conflict.
 	ctx := context.Background()
-	nn := types.NamespacedName{Name: checkName, Namespace: checkNamespace}
-	_, err := khapi.GetCheck(ctx, c, nn)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			hc := &khapi.HealthCheck{ObjectMeta: metav1.ObjectMeta{Name: checkName, Namespace: checkNamespace}}
-			err = khapi.CreateCheck(ctx, c, hc)
-			if err != nil {
-				return fmt.Errorf("failed to create healthcheck %s/%s: %w", checkNamespace, checkName, err)
-			}
-			return nil
-		}
-		return fmt.Errorf("failed to get healthcheck %s/%s: %w", checkNamespace, checkName, err)
-	}
-	return nil
-}
-
-// setCheckStatus sets the status on the healthcheck custom resource. When runUUID is set, the status is
-// only applied if that run is still the check's current run.
-func setCheckStatus(c client.Client, checkName string, checkNamespace string, runUUID string, incoming *khapi.HealthCheckStatus) error {
-	if c == nil {
-		return fmt.Errorf("kubernetes client not initialized")
-	}
-
-	ctx := context.Background()
-	nn := types.NamespacedName{Name: checkName, Namespace: checkNamespace}
+	nn := types.NamespacedName{Name: report.pod.Name, Namespace: report.pod.Namespace}
 	khCheck, err := khapi.GetCheck(ctx, c, nn)
+	if apierrors.IsNotFound(err) {
+		return errStaleReport
+	}
 	if err != nil {
-		if runUUID != "" && apierrors.IsNotFound(err) {
-			return errStaleReport
-		}
 		return fmt.Errorf("failed to get healthcheck: %w", err)
 	}
-
-	// The run can time out, or another report for it can land, after the report handler validated it.
-	// This runs again on every conflict retry, so a result is never applied to a different run.
-	if runUUID != "" && khCheck.Status.CurrentUUID != runUUID {
+	if report.pod.UUID == "" || khCheck.CurrentUUID() != report.pod.UUID {
 		return errStaleReport
 	}
 
-	// Merge the incoming status onto the existing status to avoid wiping
-	// derived fields like lastRunUnix and runDuration. Only update fields
-	// that the reporting pod controls.
-	if incoming != nil {
-		// Capture the report time for counters and timestamps.
-		nowUnix := time.Now().Unix()
+	// Use the scheduler's timestamp when it is available for this run.
+	status := &khCheck.Status
+	receivedUnix := report.receivedAt.Unix()
+	if status.LastRunUnix > 0 && status.LastRunUnix <= receivedUnix {
+		startedAt := time.Unix(status.LastRunUnix, 0)
+		status.LastRunDuration = report.receivedAt.Sub(startedAt)
+	}
 
-		// core health fields
-		khCheck.Status.OK = incoming.OK
-		khCheck.Status.Errors = incoming.Errors
-
-		// namespace is optional in reports; fall back to object namespace
-		if incoming.Namespace != "" {
-			khCheck.Status.Namespace = incoming.Namespace
-		}
-		if khCheck.Status.Namespace == "" {
-			khCheck.Status.Namespace = checkNamespace
-		}
-
-		// clearing currentUUID when a run completes is critical for re-scheduling
-		khCheck.Status.CurrentUUID = incoming.CurrentUUID
-
-		// track consecutive failures similarly to internal controller helpers
-		if incoming.OK {
-			khCheck.Status.ConsecutiveFailures = 0
-			khCheck.Status.SuccessCount++
-			khCheck.Status.LastOKUnix = nowUnix
-		}
-		if !incoming.OK {
-			khCheck.Status.ConsecutiveFailures++
-			khCheck.Status.FailureCount++
-			khCheck.Status.LastFailureUnix = nowUnix
-		}
+	// Persist the result and clear the UUID so the scheduler can start the next run.
+	status.OK = report.result.OK
+	status.Errors = report.result.Errors
+	status.Namespace = report.pod.Namespace
+	khCheck.SetCurrentUUID("")
+	if status.OK {
+		status.ConsecutiveFailures = 0
+		status.SuccessCount++
+		status.LastOKUnix = receivedUnix
 	} else {
-		if khCheck.Status.Namespace == "" {
-			khCheck.Status.Namespace = checkNamespace
-		}
+		status.ConsecutiveFailures++
+		status.FailureCount++
+		status.LastFailureUnix = receivedUnix
 	}
 
 	err = khapi.UpdateCheck(ctx, c, khCheck)
 	if err != nil {
 		// the check can be deleted between the read above and this write
-		if runUUID != "" && apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return errStaleReport
 		}
 		return fmt.Errorf("failed to update healthcheck status: %w", err)
 	}
 
-	if incoming != nil && incoming.CurrentUUID == "" && Globals.kh != nil {
+	if Globals.kh != nil {
 		Globals.kh.ReleaseCheckStart(nn)
 	}
 

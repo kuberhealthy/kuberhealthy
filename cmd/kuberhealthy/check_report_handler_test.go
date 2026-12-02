@@ -43,13 +43,9 @@ func TestCheckReportHandler(t *testing.T) {
 		validateUsingRequestHeaderFunc = func(ctx context.Context, r *http.Request) (PodReportInfo, bool, error) {
 			return PodReportInfo{Name: "my-check", Namespace: "my-namespace", UUID: "abc"}, true, nil
 		}
-		var storedName, storedNamespace, storedUUID string
-		var storedDetails *khapi.HealthCheckStatus
-		storeCheckStateFunc = func(_ client.Client, name, namespace, runUUID string, details *khapi.HealthCheckStatus) error {
-			storedName = name
-			storedNamespace = namespace
-			storedUUID = runUUID
-			storedDetails = details
+		var storedReport checkReport
+		storeCheckStateFunc = func(_ client.Client, report checkReport) error {
+			storedReport = report
 			return nil
 		}
 
@@ -69,15 +65,9 @@ func TestCheckReportHandler(t *testing.T) {
 		if rr.Code != http.StatusOK {
 			t.Fatalf("expected status %d, got %d", http.StatusOK, rr.Code)
 		}
-		if storedName != "my-check" || storedNamespace != "my-namespace" {
-			t.Fatalf("storeCheckState called with unexpected values: %s %s", storedName, storedNamespace)
-		}
-		if storedUUID != "abc" {
-			t.Fatalf("storeCheckState called with unexpected run uuid: %q", storedUUID)
-		}
-		if storedDetails == nil || !storedDetails.OK {
-			t.Fatalf("storeCheckState received incorrect details: %+v", storedDetails)
-		}
+		require.Equal(t, PodReportInfo{Name: "my-check", Namespace: "my-namespace", UUID: "abc"}, storedReport.pod)
+		require.Equal(t, report, storedReport.result)
+		require.False(t, storedReport.receivedAt.IsZero())
 	})
 
 	// a report lacking error details while not OK results in a bad request
@@ -86,7 +76,7 @@ func TestCheckReportHandler(t *testing.T) {
 			return PodReportInfo{Name: "my-check", Namespace: "my-namespace", UUID: "abc"}, true, nil
 		}
 		storeCalled := false
-		storeCheckStateFunc = func(client.Client, string, string, string, *khapi.HealthCheckStatus) error {
+		storeCheckStateFunc = func(client.Client, checkReport) error {
 			storeCalled = true
 			return nil
 		}
@@ -118,7 +108,7 @@ func TestCheckReportHandler(t *testing.T) {
 			return PodReportInfo{Name: "my-check", Namespace: "my-namespace", UUID: "abc"}, true, nil
 		}
 		storeCalled := false
-		storeCheckStateFunc = func(client.Client, string, string, string, *khapi.HealthCheckStatus) error {
+		storeCheckStateFunc = func(client.Client, checkReport) error {
 			storeCalled = true
 			return nil
 		}
@@ -183,7 +173,7 @@ func TestCheckReportHandler(t *testing.T) {
 			return PodReportInfo{Name: check.Name, Namespace: check.Namespace, UUID: check.CurrentUUID()}, true, nil
 		}
 		storeCalled := false
-		storeCheckStateFunc = func(client.Client, string, string, string, *khapi.HealthCheckStatus) error {
+		storeCheckStateFunc = func(client.Client, checkReport) error {
 			storeCalled = true
 			return nil
 		}
@@ -207,7 +197,7 @@ func TestCheckReportHandler(t *testing.T) {
 		validateUsingRequestHeaderFunc = func(ctx context.Context, r *http.Request) (PodReportInfo, bool, error) {
 			return PodReportInfo{Name: "my-check", Namespace: "my-namespace", UUID: "abc"}, true, nil
 		}
-		storeCheckStateFunc = func(client.Client, string, string, string, *khapi.HealthCheckStatus) error {
+		storeCheckStateFunc = func(client.Client, checkReport) error {
 			return fmt.Errorf("failed to update healthcheck status: %w", errStaleReport)
 		}
 
