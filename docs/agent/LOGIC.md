@@ -25,8 +25,9 @@ Four primary flows starting in `cmd/kuberhealthy`:
 1. `startScheduleLoop` in `internal/kuberhealthy` evaluates known checks and
    determines whether any need to run based on the stored status and the
    configured intervals.
-2. When a run is due, the controller creates a `Pod` derived from the check's
-   embedded `PodSpec`, annotating it with identifying labels and run metadata.
+2. When a run is due, the controller stores the run UUID and start time together.
+   It then creates a `Pod` derived from the check's embedded `PodSpec` with
+   identifying labels and run metadata.
 3. The controller monitors the pod lifecycle. It enforces timeouts with a small
    grace period and records Kubernetes events that describe failures.
 4. Once a pod exits successfully, the controller waits for a report from the pod
@@ -42,12 +43,11 @@ Four primary flows starting in `cmd/kuberhealthy`:
 ## Reporting Results
 
 1. Check pods submit their status to the `/check` endpoint on the HTTP server.
-2. `checkReportHandler` validates the payload, verifies the run UUID, and writes
-   the success flag and any error strings into the `status` block of the
-   `HealthCheck` resource.
-3. `internal/kuberhealthy` records the run metadata (duration, timestamps, and
-   failure counts) so subsequent scheduling decisions can skip recent runs and
-   inform the Prometheus exporter.
+2. `checkReportHandler` validates the payload and verifies the run UUID.
+3. The report status update rechecks the UUID and records the result and elapsed
+   time from the stored run start to receipt of the report. It clears the UUID
+   so the scheduler can start the next run. The Prometheus exporter reads the
+   stored duration.
 
 ## Pod Reaping
 

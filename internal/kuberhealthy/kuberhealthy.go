@@ -814,8 +814,8 @@ func (kh *Kuberhealthy) failRunIfOverdue(checkName types.NamespacedName, uuid st
 	}
 }
 
-// recordPodCreationFailure refreshes the check status, records the pod creation error, and marks the run as failed.
-func (kh *Kuberhealthy) recordPodCreationFailure(checkName types.NamespacedName, err error) error {
+// recordPodCreationFailure records the error and restores the previous start time so the scheduler can retry.
+func (kh *Kuberhealthy) recordPodCreationFailure(checkName types.NamespacedName, previousRunUnix int64, err error) error {
 	ctx := kh.controllerContext()
 
 	// fetch the latest check to ensure we update the current status fields
@@ -831,6 +831,7 @@ func (kh *Kuberhealthy) recordPodCreationFailure(checkName types.NamespacedName,
 	}
 	check.SetCheckExecutionError([]string{message})
 	check.SetNotOK()
+	check.Status.LastRunUnix = previousRunUnix
 	check.Status.FailureCount++
 	check.Status.ConsecutiveFailures++
 	check.Status.LastFailureUnix = time.Now().Unix()
@@ -921,15 +922,15 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 		return fmt.Errorf("check %s is already being started", checkName)
 	}
 
-	// use CurrentUUID to signal the check is running
-	err := kh.setFreshUUID(checkName)
+	// Persist the UUID and start time together before the pod can report.
+	startTime := time.Now()
+	previousRunUnix, err := kh.setFreshUUID(checkName, startTime)
 	if err != nil {
 		kh.finishStartCheck(checkName)
-		return fmt.Errorf("unable to set running UUID: %w", err)
+		return fmt.Errorf("unable to record check start: %w", err)
 	}
 
-	// record the start time so we can persist it once the pod exists
-	startTime := time.Now()
+	// Use the same start time for the pod metadata and deadline.
 	healthCheck.Status.LastRunUnix = startTime.Unix()
 
 	// HTTP and TCP checks run in the controller instead of a checker pod
@@ -947,7 +948,7 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 			kh.Recorder.Event(healthCheck, corev1.EventTypeWarning, "PodCreateFailed", fmt.Sprintf("failed to create pod: %v", err))
 		}
 		creationErr := fmt.Errorf("failed to create check pod: %w", err)
-		statusErr := kh.recordPodCreationFailure(checkName, creationErr)
+		statusErr := kh.recordPodCreationFailure(checkName, previousRunUnix, creationErr)
 		if statusErr != nil {
 			log.Errorf("start check: failed to persist pod creation failure for %s/%s: %v", healthCheck.Namespace, healthCheck.Name, statusErr)
 		}
@@ -958,12 +959,6 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 		return creationErr
 	}
 
-	// persist the start time now that the pod exists so timeout tracking resumes accurately
-	err = kh.setLastRunTime(checkName, startTime)
-	if err != nil {
-		kh.finishStartCheck(checkName)
-		return fmt.Errorf("unable to set check start time: %w", err)
-	}
 	if kh.Recorder != nil {
 		kh.Recorder.Eventf(healthCheck, corev1.EventTypeNormal, "PodStarted", "check pod scheduled at %s", startTime.Format(time.RFC3339))
 	}
@@ -1576,20 +1571,23 @@ func (k *Kuberhealthy) clearUUID(checkName types.NamespacedName) error {
 	return nil
 }
 
-// setFreshUUID generates a UUID and sets it on the check.
-func (k *Kuberhealthy) setFreshUUID(checkName types.NamespacedName) error {
+// setFreshUUID records the new run and returns the old start time for pod creation failure recovery.
+func (k *Kuberhealthy) setFreshUUID(checkName types.NamespacedName, startTime time.Time) (int64, error) {
 	ctx := k.controllerContext()
+	var previousRunUnix int64
 
 	// retry on conflict so a concurrent update to the check does not make
 	// the start fail until the next scheduled run
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// get the check as it is right now
 		khCheck, err := k.readCheck(checkName)
 		if err != nil {
 			return fmt.Errorf("failed to get check: %w", err)
 		}
 
+		previousRunUnix = khCheck.Status.LastRunUnix
 		khCheck.SetCurrentUUID(uuid.NewString())
+		khCheck.Status.LastRunUnix = startTime.Unix()
 
 		// update the HealthCheck resource
 		err = khapi.UpdateCheck(ctx, k.CheckClient, khCheck)
@@ -1598,6 +1596,7 @@ func (k *Kuberhealthy) setFreshUUID(checkName types.NamespacedName) error {
 		}
 		return nil
 	})
+	return previousRunUnix, err
 }
 
 // setOK sets the OK property on the status of a HealthCheck
@@ -1634,25 +1633,6 @@ func (k *Kuberhealthy) getLastRunTime(checkName types.NamespacedName) (time.Time
 	// secs is your Unix timestamp in seconds (int64)
 	t := time.Unix(khCheck.Status.LastRunUnix, 0).UTC()
 	return t, nil
-}
-
-// setLastRunTime sets the last run start time unix time
-func (k *Kuberhealthy) setLastRunTime(checkName types.NamespacedName, lastRunTime time.Time) error {
-	ctx := k.controllerContext()
-
-	khCheck, err := k.readCheck(checkName)
-	if err != nil {
-		return fmt.Errorf("failed to get check: %w", err)
-	}
-
-	khCheck.Status.LastRunUnix = lastRunTime.Unix()
-
-	err = khapi.UpdateCheck(ctx, k.CheckClient, khCheck)
-	if err != nil {
-		return fmt.Errorf("failed to update LastRun time: %w", err)
-	}
-
-	return nil
 }
 
 // setRunDuration sets the time the last check took to run

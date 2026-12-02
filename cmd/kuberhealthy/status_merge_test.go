@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuberhealthy/kuberhealthy/v3/internal/health"
 	khapi "github.com/kuberhealthy/kuberhealthy/v3/pkg/api"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -11,8 +12,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-// TestSetCheckStatusMergesAndClearsUUID verifies that setCheckStatus merges incoming
-// fields without wiping timing fields, and that it clears the UUID to allow repeats.
+// TestSetCheckStatusMergesAndClearsUUID verifies that report storage updates the duration
+// and clears the UUID while preserving the start timestamp used by the scheduler.
 func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping test in short mode")
@@ -50,8 +51,13 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(existing).WithStatusSubresource(existing).Build()
 
-	incoming := &khapi.HealthCheckStatus{OK: true, Errors: []string{}, CurrentUUID: ""}
-	err = setCheckStatus(cl, name, namespace, incoming)
+	receivedAt := time.Unix(originalLast, 0).Add(2*time.Minute + 500*time.Millisecond)
+	report := checkReport{
+		pod:        PodReportInfo{Name: name, Namespace: namespace, UUID: existing.CurrentUUID()},
+		result:     health.Report{OK: true},
+		receivedAt: receivedAt,
+	}
+	err = setCheckStatus(cl, report)
 	if err != nil {
 		t.Fatalf("setCheckStatus returned error: %v", err)
 	}
@@ -71,8 +77,9 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 	if updated.Status.LastRunUnix != originalLast {
 		t.Fatalf("lastRunUnix was modified: got %d want %d", updated.Status.LastRunUnix, originalLast)
 	}
-	if updated.Status.LastRunDuration != originalDur {
-		t.Fatalf("runDuration was modified: got %s want %s", updated.Status.LastRunDuration, originalDur)
+	wantedDuration := 2*time.Minute + 500*time.Millisecond
+	if updated.Status.LastRunDuration != wantedDuration {
+		t.Fatalf("runDuration = %s, want %s", updated.Status.LastRunDuration, wantedDuration)
 	}
 	if updated.Status.ConsecutiveFailures != 0 {
 		t.Fatalf("consecutiveFailures not reset on OK, got %d", updated.Status.ConsecutiveFailures)

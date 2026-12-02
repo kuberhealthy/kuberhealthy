@@ -142,11 +142,13 @@ func TestBuiltInCheckUsesOriginalDeadline(t *testing.T) {
 	requested, _ := newStalledProbeTransport(t)
 	check := newBuiltInTestCheck("expired-start", "http://probe.invalid")
 	check.Status.CurrentUUID = "expired-run"
+	started := time.Now().Add(-time.Hour)
+	check.Status.LastRunUnix = started.Unix()
 	kh, nn := newProbeLifecycleController(t, check)
 	require.True(t, kh.tryStartCheck(nn))
 
 	// Model bookkeeping completing after the entire run deadline has passed.
-	require.NoError(t, kh.startBuiltInCheck(kh.controllerContext(), nn, time.Now().Add(-time.Hour)))
+	require.NoError(t, kh.startBuiltInCheck(kh.controllerContext(), nn, started))
 	require.Eventually(t, func() bool {
 		kh.builtInMu.Lock()
 		defer kh.builtInMu.Unlock()
