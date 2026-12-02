@@ -42,6 +42,8 @@
     exact `PodSpec` to run, while `Status` captures runtime results.
   - `Status` now includes success/failure counters and timestamps for the last
     OK or failed run, enabling SLO-focused metrics.
+  - `currentRunStartUnixMicro` timestamps the active UUID for measuring pod-run
+    durations across replicas. `lastRunUnix` remains the scheduler timestamp in seconds.
 - **`CheckPodSpec` and `CheckPodMetadata`**
   - Define the pod template executed for each run, plus optional labels and
     annotations applied by the controller.
