@@ -30,7 +30,8 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 		name      = "merge-check"
 		namespace = "default"
 	)
-	originalLast := time.Now().Add(-2 * time.Minute).Unix()
+	startedAt := time.Unix(1700000000, 900000000)
+	originalLast := startedAt.Unix()
 	originalDur := 42 * time.Second
 
 	existing := &khapi.HealthCheck{
@@ -39,19 +40,20 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 			Namespace: namespace,
 		},
 		Status: khapi.HealthCheckStatus{
-			OK:                  false,
-			Errors:              []string{"prior error"},
-			ConsecutiveFailures: 2,
-			LastRunDuration:     originalDur,
-			Namespace:           "", // exercise defaulting path
-			CurrentUUID:         "abc-123",
-			LastRunUnix:         originalLast,
+			OK:                       false,
+			Errors:                   []string{"prior error"},
+			ConsecutiveFailures:      2,
+			LastRunDuration:          originalDur,
+			Namespace:                "", // exercise defaulting path
+			CurrentUUID:              "abc-123",
+			LastRunUnix:              originalLast,
+			CurrentRunStartUnixMicro: startedAt.UnixMicro(),
 		},
 	}
 
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(existing).WithStatusSubresource(existing).Build()
 
-	receivedAt := time.Unix(originalLast, 0).Add(2*time.Minute + 500*time.Millisecond)
+	receivedAt := startedAt.Add(200 * time.Millisecond)
 	report := checkReport{
 		pod:        PodReportInfo{Name: name, Namespace: namespace, UUID: existing.CurrentUUID()},
 		result:     health.Report{OK: true},
@@ -77,7 +79,10 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 	if updated.Status.LastRunUnix != originalLast {
 		t.Fatalf("lastRunUnix was modified: got %d want %d", updated.Status.LastRunUnix, originalLast)
 	}
-	wantedDuration := 2*time.Minute + 500*time.Millisecond
+	if updated.Status.CurrentRunStartUnixMicro != 0 {
+		t.Fatal("completed run still has an active start time")
+	}
+	wantedDuration := 200 * time.Millisecond
 	if updated.Status.LastRunDuration != wantedDuration {
 		t.Fatalf("runDuration = %s, want %s", updated.Status.LastRunDuration, wantedDuration)
 	}

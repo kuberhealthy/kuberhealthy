@@ -3704,6 +3704,9 @@ spec:
                   type: string
                 consecutiveFailures:
                   type: integer
+                currentRunStartUnixMicro:
+                  format: int64
+                  type: integer
                 currentUUID:
                   type: string
                 errors:

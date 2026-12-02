@@ -132,6 +132,8 @@ type HealthCheckStatus struct {
 	// clear the UUID after a run completes, allowing the scheduler to start
 	// subsequent runs.
 	CurrentUUID string `json:"currentUUID"`
+	// CurrentRunStartUnixMicro is the start of the active run in Unix microseconds.
+	CurrentRunStartUnixMicro int64 `json:"currentRunStartUnixMicro,omitempty"`
 	// LastRunUnix is the last time that this check was scheduled to run.
 	LastRunUnix int64 `json:"lastRunUnix,omitempty"`
 	// SuccessCount tracks the total number of successful runs.
@@ -177,6 +179,9 @@ func (k *HealthCheck) CurrentUUID() string {
 
 // SetCurrentUUID updates the running UUID on the check status.
 func (k *HealthCheck) SetCurrentUUID(u string) {
+	if k.Status.CurrentUUID != u {
+		k.Status.CurrentRunStartUnixMicro = 0
+	}
 	k.Status.CurrentUUID = u
 }
 

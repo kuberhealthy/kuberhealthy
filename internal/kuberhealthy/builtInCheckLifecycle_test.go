@@ -145,7 +145,7 @@ func TestBuiltInCheckUsesOriginalDeadline(t *testing.T) {
 	started := time.Now().Add(-time.Hour)
 	check.Status.LastRunUnix = started.Unix()
 	kh, nn := newProbeLifecycleController(t, check)
-	require.True(t, kh.tryStartCheck(nn))
+	require.True(t, kh.tryStartCheck(nn, "test-run"))
 
 	// Model bookkeeping completing after the entire run deadline has passed.
 	require.NoError(t, kh.startBuiltInCheck(kh.controllerContext(), nn, started))
@@ -180,7 +180,7 @@ func TestBuiltInCleanupPreservesNewerRun(t *testing.T) {
 	kh.builtInRuns = map[types.NamespacedName]builtInRun{
 		nn: {uuid: "new-run", cancel: cancel},
 	}
-	require.True(t, kh.tryStartCheck(nn))
+	require.True(t, kh.tryStartCheck(nn, "test-run"))
 
 	// A stale stop or completion must neither cancel nor release the newer run.
 	kh.builtInMu.Lock()
@@ -188,7 +188,7 @@ func TestBuiltInCleanupPreservesNewerRun(t *testing.T) {
 	kh.builtInMu.Unlock()
 	kh.finishBuiltInCheck(nn, "old-run")
 	require.NoError(t, ctx.Err())
-	require.False(t, kh.tryStartCheck(nn))
+	require.False(t, kh.tryStartCheck(nn, "test-run"))
 	require.Len(t, kh.builtInRuns, 1)
 
 	// Cancellation removes the entry but leaves guard release to StopCheck.
@@ -198,9 +198,9 @@ func TestBuiltInCleanupPreservesNewerRun(t *testing.T) {
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	kh.finishBuiltInCheck(nn, "new-run")
 	require.Empty(t, kh.builtInRuns)
-	require.False(t, kh.tryStartCheck(nn))
+	require.False(t, kh.tryStartCheck(nn, "test-run"))
 	require.NoError(t, kh.StopCheck(check))
-	require.True(t, kh.tryStartCheck(nn))
+	require.True(t, kh.tryStartCheck(nn, "test-run"))
 }
 
 // TestStopBuiltInCheckSerializesRegistration verifies cancellation and UUID clearing
@@ -210,7 +210,7 @@ func TestStopBuiltInCheckSerializesRegistration(t *testing.T) {
 	check := newBuiltInTestCheck("stop-before-registration", "http://probe.invalid")
 	check.Status.CurrentUUID = "stopped-run"
 	kh, nn := newProbeLifecycleController(t, check)
-	require.True(t, kh.tryStartCheck(nn))
+	require.True(t, kh.tryStartCheck(nn, "test-run"))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	kh.builtInRuns = map[types.NamespacedName]builtInRun{
@@ -229,7 +229,7 @@ func TestStopBuiltInCheckSerializesRegistration(t *testing.T) {
 				}
 				require.False(t, locked, "registration can interleave with stopped UUID clearing")
 				require.Empty(t, kh.builtInRuns)
-				require.False(t, kh.tryStartCheck(nn), "guard released before stopped UUID clearing")
+				require.False(t, kh.tryStartCheck(nn, "test-run"), "guard released before stopped UUID clearing")
 				cleared = true
 			}
 			return cl.SubResource(name).Update(ctx, obj, opts...)
@@ -262,7 +262,7 @@ func TestStoppedBuiltInCleanupPreservesUnregisteredReplacement(t *testing.T) {
 			kh.builtInRuns = map[types.NamespacedName]builtInRun{
 				nn: {uuid: "old-run", cancel: cancel},
 			}
-			require.True(t, kh.tryStartCheck(nn))
+			require.True(t, kh.tryStartCheck(nn, "test-run"))
 
 			// Natural completion can win the cancellation mutex before StopCheck.
 			if completedBeforeStop {
@@ -272,9 +272,9 @@ func TestStoppedBuiltInCleanupPreservesUnregisteredReplacement(t *testing.T) {
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
 
 			// Pause the replacement precisely between guard acquisition and registration.
-			require.True(t, kh.tryStartCheck(nn))
+			require.True(t, kh.tryStartCheck(nn, "test-run"))
 			kh.finishBuiltInCheck(nn, "old-run")
-			require.False(t, kh.tryStartCheck(nn), "old completion released replacement guard")
+			require.False(t, kh.tryStartCheck(nn, "test-run"), "old completion released replacement guard")
 			require.Empty(t, kh.builtInRuns)
 		})
 	}
