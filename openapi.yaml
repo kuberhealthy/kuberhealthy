@@ -17,7 +17,7 @@ paths:
                 type: string
   /healthz:
     get:
-      summary: Quick health check
+      summary: Check that the Kuberhealthy process is up
       responses:
         '200':
           description: Service is healthy
@@ -27,7 +27,7 @@ paths:
                 type: string
                 example: OK
         '503':
-          description: Dependencies unavailable
+          description: Kubernetes client not initialized
   /json:
     get:
       summary: Get current status of all checks
