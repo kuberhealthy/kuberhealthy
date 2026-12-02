@@ -87,6 +87,8 @@ func main() {
 	Globals.kh.SetReportingURL(GlobalConfig.ReportingURL())
 	// Apply reaper limits after the reporting URL is known.
 	Globals.kh.ConfigureReaper(GlobalConfig.MaxCompletedPodCount, GlobalConfig.MaxErrorPodCount, GlobalConfig.ErrorPodRetentionTime, GlobalConfig.MaxCheckPodAge)
+	// Apply the default run interval and timeout for checks that don't set their own.
+	Globals.kh.SetCheckDefaults(GlobalConfig.DefaultRunInterval, GlobalConfig.DefaultCheckTimeout)
 	err = Globals.kh.StartBase(ctx, Globals.kubeConfig)
 	if err != nil {
 		log.Errorln("startup: failed to start kuberhealthy:", err)
