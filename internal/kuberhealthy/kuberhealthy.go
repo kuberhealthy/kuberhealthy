@@ -41,7 +41,11 @@ const (
 	minimumScheduleInterval = time.Second
 	// primaryCheckLabel is the canonical label key applied to checker pods so other components can find them quickly.
 	primaryCheckLabel = "healthcheck"
-	runUUIDLabel      = "kh-run-uuid"
+	// RunUUIDLabel is the pod label and annotation key carrying the active check run UUID.
+	RunUUIDLabel = "kh-run-uuid"
+	runUUIDLabel = RunUUIDLabel
+	// StartTimeAnnotation records the RFC3339Nano start timestamp on checker pods for sub-second duration tracking.
+	StartTimeAnnotation = "kuberhealthy.io/start-time"
 	// timeoutGracePeriod adds a tiny buffer before flagging a run as failed so pods can finish cleanly at the
 	// deadline without tripping a race.
 	timeoutGracePeriod = 2 * time.Second
@@ -790,17 +794,26 @@ func (kh *Kuberhealthy) failRunIfOverdue(checkName types.NamespacedName, uuid st
 	}
 
 	// persist the timeout result on the check status so the web UI immediately reflects the failure
+	now := time.Now()
+	runDuration := now.Sub(startedAt)
+	if runDuration < 0 {
+		runDuration = 0
+	}
 	check.SetCheckExecutionError([]string{statusMessage})
 	check.SetNotOK()
 	check.Status.FailureCount++
 	check.Status.ConsecutiveFailures++
-	check.Status.LastFailureUnix = time.Now().Unix()
+	check.Status.LastFailureUnix = now.Unix()
+	check.Status.LastRunDuration = runDuration
 
 	err = khapi.UpdateCheck(ctx, kh.CheckClient, check)
 	if err != nil {
 		log.Errorf("timeout: failed updating check %s/%s timeout status: %v", check.Namespace, check.Name, err)
 		return
 	}
+
+	// record the timed-out run duration in the cumulative per-check histogram
+	kh.RecordCheckExecutionDuration(check.Namespace, check.Name, runDuration)
 
 	// emit a warning event to surface the timeout in kubectl describe and other tooling
 	if kh.Recorder != nil {
@@ -929,7 +942,7 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 	}
 
 	// record the start time so we can persist it once the pod exists
-	startTime := time.Now()
+	startTime := time.Now().UTC()
 	healthCheck.Status.LastRunUnix = startTime.Unix()
 
 	// HTTP and TCP checks run in the controller instead of a checker pod
@@ -937,8 +950,9 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 		return kh.startBuiltInCheck(ctx, checkName, startTime)
 	}
 
-	// craft a full pod spec using the check's pod spec
+	// craft a full pod spec using the check's pod spec and record sub-second start time
 	podSpec := kh.CheckPodSpec(healthCheck)
+	podSpec.Annotations[StartTimeAnnotation] = startTime.Format(time.RFC3339Nano)
 
 	// create the checker pod and unwind the run metadata if scheduling fails
 	err = kh.CheckClient.Create(ctx, podSpec)
@@ -1120,6 +1134,9 @@ func (kh *Kuberhealthy) StopCheck(healthCheck *khapi.HealthCheck) error {
 	kh.clearUUID(checkName)
 	kh.builtInMu.Unlock()
 
+	// Remove the cumulative duration histogram series for the stopped check.
+	kh.DeleteCheckExecutionDuration(healthCheck.GetNamespace(), healthCheck.GetName())
+
 	// calculate the run time and record it
 	lastRunTime, err := kh.getLastRunTime(checkName)
 	if err != nil {
@@ -1229,13 +1246,18 @@ func (kh *Kuberhealthy) reapOnce() error {
 		checkList.Items[i].EnsureCreationTimestamp()
 	}
 
+	activeChecks := make(map[string]struct{}, len(checkList.Items))
 	for i := range checkList.Items {
 		check := &checkList.Items[i]
+		activeChecks[check.Namespace+"/"+check.Name] = struct{}{}
 		cleanupErr := kh.cleanupPodsForCheck(check)
 		if cleanupErr != nil {
 			log.Errorf("reaper: cleanup pods for %s/%s: %v", check.Namespace, check.Name, cleanupErr)
 		}
 	}
+
+	// Prune cumulative duration histograms for checks that no longer exist.
+	kh.PruneCheckExecutionDurations(activeChecks)
 
 	// Record the sweep duration for metrics after cleanup completes.
 	kh.recordReaperMetrics(time.Since(startTime))
