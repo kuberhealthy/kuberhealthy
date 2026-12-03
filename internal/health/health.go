@@ -34,6 +34,21 @@ type State struct {
 	Controller    ControllerMetrics `json:"-"`
 }
 
+// CheckExecutionDurationBuckets defines the Prometheus histogram bucket upper bounds (in seconds)
+// for kuberhealthy_check_execution_duration_seconds.
+var CheckExecutionDurationBuckets = []float64{
+	0.25, 0.5, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 30, 45, 60, 120, 300,
+}
+
+// DurationHistogram captures cumulative bucket counts, sum, and run count for a single check.
+type DurationHistogram struct {
+	Namespace    string
+	Check        string
+	BucketCounts []uint64
+	Count        uint64
+	Sum          float64
+}
+
 // ControllerMetrics captures controller-level statistics for metrics emission.
 type ControllerMetrics struct {
 	IsLeader                       bool
@@ -41,6 +56,7 @@ type ControllerMetrics struct {
 	SchedulerDueChecks             int
 	ReaperLastSweepDurationSeconds float64
 	ReaperDeletedPodsTotalByReason map[string]int64
+	CheckExecutionDurations        []DurationHistogram
 }
 
 // NewControllerMetrics builds a ControllerMetrics struct with initialized maps.
