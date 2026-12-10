@@ -276,6 +276,16 @@ func (c *Config) LoadFromEnv() error {
 		c.PromMetricsConfig.LabelValueMaxLength = parsedLength
 	}
 
+	// parse the v2-compatible check label toggle
+	namespacedCheckLabel := os.Getenv("KH_PROM_NAMESPACED_CHECK_LABEL")
+	if namespacedCheckLabel != "" {
+		parsedBool, err := strconv.ParseBool(namespacedCheckLabel)
+		if err != nil {
+			return fmt.Errorf("invalid KH_PROM_NAMESPACED_CHECK_LABEL: %w", err)
+		}
+		c.PromMetricsConfig.NamespacedCheckLabel = parsedBool
+	}
+
 	// update the target namespace for checks when provided
 	targetNamespace := os.Getenv("KH_TARGET_NAMESPACE")
 	if targetNamespace != "" {

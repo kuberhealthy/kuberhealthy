@@ -21,6 +21,7 @@ Configured via environment variables only — no flags. Defaults match `deploy/k
 | `KH_PROM_LABEL_ALLOWLIST` | Comma-separated list of extra label keys to include (e.g. `severity,category`) | `severity,category` |
 | `KH_PROM_LABEL_DENYLIST` | Comma-separated list of extra label keys to exclude from metrics | unset |
 | `KH_PROM_LABEL_VALUE_MAX_LENGTH` | Maximum length of extra label values; `0` disables truncation | `256` |
+| `KH_PROM_NAMESPACED_CHECK_LABEL` | When `true`, emit the `check` label as `<namespace>/<name>` (the v2 format) so existing dashboards and alerts keep matching | `false` |
 | `KH_TARGET_NAMESPACE` | Namespace to watch for `HealthCheck` resources; empty means all namespaces | `` |
 | `KH_DEFAULT_RUN_INTERVAL` | Default run interval for checks that omit `spec.runInterval` | `10m` |
 | `KH_CHECK_REPORT_URL` | Base URL used by checker pods to report results; `/check` is appended automatically. Do not include `/check` | `http://kuberhealthy.<namespace>.svc.cluster.local` |

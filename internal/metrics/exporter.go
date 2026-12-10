@@ -10,11 +10,12 @@ import (
 )
 
 type PromMetricsConfig struct {
-	SuppressErrorLabel  bool     `yaml:"suppressErrorLabel,omitempty"`  // do we want to supress error label in metrics output(default: false)
-	ErrorLabelMaxLength int      `yaml:"errorLabelMaxLength,omitempty"` // if not suppress, then bound the error label value length to a number of bytes
-	LabelAllowlist      []string `yaml:"labelAllowlist,omitempty"`      // allowlisted labels for inclusion in metrics output
-	LabelDenylist       []string `yaml:"labelDenylist,omitempty"`       // denylisted labels for exclusion from metrics output
-	LabelValueMaxLength int      `yaml:"labelValueMaxLength,omitempty"` // bound extra label values to a maximum byte length
+	SuppressErrorLabel   bool     `yaml:"suppressErrorLabel,omitempty"`   // do we want to supress error label in metrics output(default: false)
+	ErrorLabelMaxLength  int      `yaml:"errorLabelMaxLength,omitempty"`  // if not suppress, then bound the error label value length to a number of bytes
+	LabelAllowlist       []string `yaml:"labelAllowlist,omitempty"`       // allowlisted labels for inclusion in metrics output
+	LabelDenylist        []string `yaml:"labelDenylist,omitempty"`        // denylisted labels for exclusion from metrics output
+	LabelValueMaxLength  int      `yaml:"labelValueMaxLength,omitempty"`  // bound extra label values to a maximum byte length
+	NamespacedCheckLabel bool     `yaml:"namespacedCheckLabel,omitempty"` // emit the check label as <namespace>/<name>, the format Kuberhealthy v2 used
 }
 
 // buildLabelSet converts a list into a lookup map for faster checks.
@@ -90,6 +91,16 @@ func baseCheckLabels(checkName string, namespace string) map[string]string {
 		"check":     checkName,
 		"namespace": namespace,
 	}
+}
+
+// checkLabelValue returns the check label value, optionally prefixed with the
+// namespace so dashboards and alerts built on v2 metrics keep matching.
+func checkLabelValue(checkName string, namespace string, namespaced bool) string {
+	// Keep the bare name unless the v2 format is requested.
+	if !namespaced || namespace == "" {
+		return checkName
+	}
+	return namespace + "/" + checkName
 }
 
 // copyLabels duplicates a label map so mutations are safe.
@@ -226,7 +237,7 @@ func GenerateMetricsWithTime(state health.State, config PromMetricsConfig, now t
 		}
 
 		// Base labels for all check metrics.
-		labels := baseCheckLabels(checkName, detail.Namespace)
+		labels := baseCheckLabels(checkLabelValue(checkName, detail.Namespace, config.NamespacedCheckLabel), detail.Namespace)
 
 		// Include optional labels from check metadata.
 		severity := ""

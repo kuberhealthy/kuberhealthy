@@ -3,6 +3,7 @@ package metrics
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,5 +86,45 @@ func TestGenerateMetricsGolden(t *testing.T) {
 
 	if string(expected) != output {
 		t.Fatalf("metrics output did not match golden file")
+	}
+}
+
+// TestGenerateMetricsNamespacedCheckLabel verifies the opt-in v2 check label format.
+func TestGenerateMetricsNamespacedCheckLabel(t *testing.T) {
+	// Build a single passing check in a known namespace.
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	state := health.NewState()
+	detail := health.CheckDetail{HealthCheckStatus: khapi.HealthCheckStatus{}}
+	detail.OK = true
+	detail.Namespace = "kuberhealthy"
+	state.CheckDetails["daemonset"] = detail
+
+	tests := []struct {
+		name       string
+		namespaced bool
+		want       string
+	}{
+		{name: "default bare name", namespaced: false, want: `check="daemonset"`},
+		{name: "v2 namespaced name", namespaced: true, want: `check="kuberhealthy/daemonset"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render metrics with the toggle under test.
+			output := GenerateMetricsWithTime(state, PromMetricsConfig{NamespacedCheckLabel: tc.namespaced}, now)
+			found := 0
+			for _, line := range strings.Split(output, "\n") {
+				// Only per-check series carry the check label.
+				if !strings.HasPrefix(line, "kuberhealthy_check") || !strings.Contains(line, "check=") {
+					continue
+				}
+				found++
+				if !strings.Contains(line, tc.want) || !strings.Contains(line, `namespace="kuberhealthy"`) {
+					t.Errorf("metric line %q: want %s and namespace=\"kuberhealthy\"", line, tc.want)
+				}
+			}
+			if found == 0 {
+				t.Fatal("no per-check metric lines rendered")
+			}
+		})
 	}
 }
