@@ -33,3 +33,4 @@
 - [Ajay Kalambur](https://github.com/kalamburajay)
 - [Lorenzo Setale](https://setale.me/)
 - [Rachel Sheikh](https://github.com/sheikhrachel)
+- [Pierre Barrau](https://github.com/PGBI)
