@@ -35,6 +35,7 @@ func TestGenerateMetricsGolden(t *testing.T) {
 
 	// Add a successful check with metadata labels and a run UUID.
 	daemonset := health.CheckDetail{HealthCheckStatus: khapi.HealthCheckStatus{}}
+	daemonset.Name = "daemonset"
 	daemonset.OK = true
 	daemonset.Namespace = "kuberhealthy"
 	daemonset.LastRunDuration = 4 * time.Second
@@ -51,6 +52,7 @@ func TestGenerateMetricsGolden(t *testing.T) {
 
 	// Add a failing check with errors and no recent success timestamp.
 	deployment := health.CheckDetail{HealthCheckStatus: khapi.HealthCheckStatus{}}
+	deployment.Name = "deployment"
 	deployment.OK = false
 	deployment.Namespace = "kuberhealthy"
 	deployment.Errors = []string{"error one", "error two"}
@@ -95,6 +97,7 @@ func TestGenerateMetricsNamespacedCheckLabel(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	state := health.NewState()
 	detail := health.CheckDetail{HealthCheckStatus: khapi.HealthCheckStatus{}}
+	detail.Name = "daemonset"
 	detail.OK = true
 	detail.Namespace = "kuberhealthy"
 	state.CheckDetails["daemonset"] = detail

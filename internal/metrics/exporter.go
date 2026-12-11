@@ -229,7 +229,7 @@ func GenerateMetricsWithTime(state health.State, config PromMetricsConfig, now t
 	histogramSum := 0.0
 
 	// Parse through all check details and append to metric sets.
-	for checkName, detail := range state.CheckDetails {
+	for _, detail := range state.CheckDetails {
 		// Determine the check status for the gauge.
 		checkStatus := "0"
 		if detail.OK {
@@ -237,7 +237,7 @@ func GenerateMetricsWithTime(state health.State, config PromMetricsConfig, now t
 		}
 
 		// Base labels for all check metrics.
-		labels := baseCheckLabels(checkLabelValue(checkName, detail.Namespace, config.NamespacedCheckLabel), detail.Namespace)
+		labels := baseCheckLabels(checkLabelValue(detail.Name, detail.Namespace, config.NamespacedCheckLabel), detail.Namespace)
 
 		// Include optional labels from check metadata.
 		severity := ""
