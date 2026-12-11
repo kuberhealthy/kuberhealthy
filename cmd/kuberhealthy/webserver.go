@@ -629,7 +629,7 @@ var (
 
 // prometheusMetricsHandler is a handler for all prometheus metrics requests
 func prometheusMetricsHandler(w http.ResponseWriter, _ *http.Request) error {
-	state := getCurrentState([]string{})
+	state := getCurrentStatusKeyedBy([]string{}, namespacedCheckKey)
 
 	m := metrics.GenerateMetrics(state, GlobalConfig.PromMetricsConfig)
 	// write summarized health check results back to caller
@@ -867,6 +867,22 @@ func getCurrentState(namespaces []string) health.State {
 // their CRD objects and returns the summary as a health.State.
 // Failures to fetch CRD state return an error.
 func getCurrentStatusForNamespaces(namespaces []string) health.State {
+	return getCurrentStatusKeyedBy(namespaces, checkNameKey)
+}
+
+// checkNameKey keys checks by name, the format of the JSON status output.
+func checkNameKey(_ string, name string) string {
+	return name
+}
+
+// namespacedCheckKey keeps checks that share a name across namespaces apart.
+func namespacedCheckKey(namespace string, name string) string {
+	return namespace + "/" + name
+}
+
+// getCurrentStatusKeyedBy builds the state of all checks in the requested namespaces, keying
+// CheckDetails with key.
+func getCurrentStatusKeyedBy(namespaces []string, key func(namespace string, name string) string) health.State {
 	state := health.NewState()
 	if Globals.khClient == nil {
 		state.OK = false
@@ -904,7 +920,7 @@ func getCurrentStatusForNamespaces(namespaces []string) health.State {
 		}
 		check.EnsureCreationTimestamp()
 
-		status := health.CheckDetail{HealthCheckStatus: check.Status}
+		status := health.CheckDetail{HealthCheckStatus: check.Status, Name: check.Name}
 		// Store labels for metrics derivation without exposing them in the JSON status output.
 		status.Labels = check.Labels
 		status.RunIntervalSeconds = int64(runInterval.Seconds())
@@ -927,7 +943,7 @@ func getCurrentStatusForNamespaces(namespaces []string) health.State {
 			next := time.Unix(check.Status.LastRunUnix, 0).Add(runInterval)
 			status.NextRunUnix = next.Unix()
 		}
-		state.CheckDetails[check.Name] = status
+		state.CheckDetails[key(check.Namespace, check.Name)] = status
 		if !status.OK {
 			state.OK = false
 			state.AddError(status.Errors...)
