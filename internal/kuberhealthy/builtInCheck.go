@@ -287,6 +287,21 @@ func runTLSHandshake(ctx context.Context, conn net.Conn, probe *khapi.TCPCheck) 
 	return nil
 }
 
+// setProbeHeaders adds the configured headers to the probe request. Go's HTTP client takes the
+// Host header from req.Host and ignores req.Header["Host"], so a configured Host is applied there.
+func setProbeHeaders(req *http.Request, headers map[string]string) {
+	for k, v := range headers {
+		// the client never sends a Host entry from req.Header
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+
+		// every other header goes on the request as configured
+		req.Header.Set(k, v)
+	}
+}
+
 // runHTTPProbe sends the request and checks the status code and body.
 func runHTTPProbe(ctx context.Context, probe *khapi.HTTPCheck) error {
 	// compile the body regex first so a bad pattern is reported clearly
@@ -305,9 +320,7 @@ func runHTTPProbe(ctx context.Context, probe *khapi.HTTPCheck) error {
 	if err != nil {
 		return fmt.Errorf("invalid http request: %w", err)
 	}
-	for k, v := range probe.Headers {
-		req.Header.Set(k, v)
-	}
+	setProbeHeaders(req, probe.Headers)
 
 	// send the request and time how long the response headers take
 	client := newProbeHTTPClient(probe.InsecureSkipVerify)

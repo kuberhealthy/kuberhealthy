@@ -104,6 +104,27 @@ func TestRunHTTPProbeSendsMethodAndHeaders(t *testing.T) {
 	require.Equal(t, "kuberhealthy", gotHeader)
 }
 
+// TestRunHTTPProbeSendsHostHeader checks that a configured Host header reaches the server, which
+// lets a check probe a virtual host through a service or IP address.
+func TestRunHTTPProbeSendsHostHeader(t *testing.T) {
+	t.Parallel()
+
+	// record the host the server received
+	var gotHost string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	// the header key is matched case-insensitively
+	probe := &khapi.HTTPCheck{URL: srv.URL, Headers: map[string]string{"host": "app.example.com"}}
+	err := runHTTPProbe(context.Background(), probe)
+	require.NoError(t, err)
+	require.Equal(t, "app.example.com", gotHost)
+}
+
 // TestRunTCPProbe checks that the TCP probe passes for an open port and fails for a closed one.
 func TestRunTCPProbe(t *testing.T) {
 	t.Parallel()
