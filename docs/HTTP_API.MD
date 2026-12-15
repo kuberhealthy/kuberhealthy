@@ -31,6 +31,10 @@ The request must be a JSON payload with `ok` and `errors` fields (case-insensiti
 ```
 Set `Content-Type: application/json`.
 
+After accepting a checker pod's result, Kuberhealthy records the elapsed time
+from the controller's run start to receipt of the report. The
+`kuberhealthy_check_duration_seconds` gauge exposes this value in seconds.
+
 ## Manual run and log access
 
 - `POST /api/run?namespace=<namespace>&healthcheck=<healthcheck>` triggers an immediate

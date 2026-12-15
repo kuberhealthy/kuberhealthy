@@ -210,7 +210,7 @@ func TestStartCheckBuiltInRecordsResultWithoutPod(t *testing.T) {
 	require.Empty(t, pods.Items)
 
 	// the start guard is released so the next run can start
-	require.True(t, kh.tryStartCheck(nn))
+	require.True(t, kh.tryStartCheck(nn, "test-run"))
 }
 
 // TestRecordBuiltInResultDropsStaleRun checks that a result for an old run UUID is not stored.

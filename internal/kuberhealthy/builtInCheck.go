@@ -31,16 +31,9 @@ type builtInRun struct {
 	cancel context.CancelFunc
 }
 
-// startBuiltInCheck records the run start and runs the check's HTTP or TCP probe in a goroutine.
+// startBuiltInCheck runs an already registered HTTP or TCP probe in a goroutine.
 // It is the pod-less counterpart of the pod creation in StartCheck.
 func (kh *Kuberhealthy) startBuiltInCheck(ctx context.Context, checkName types.NamespacedName, startTime time.Time) error {
-	// persist the start time so timeout tracking and the UI see the run
-	err := kh.setLastRunTime(checkName, startTime)
-	if err != nil {
-		kh.finishStartCheck(checkName)
-		return fmt.Errorf("unable to set check start time: %w", err)
-	}
-
 	// Serialize registration with cancellation. A stop that already cleared the UUID
 	// prevents registration; a later stop will find the registered cancellation.
 	kh.builtInMu.Lock()

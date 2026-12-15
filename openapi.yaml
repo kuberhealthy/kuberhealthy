@@ -255,6 +255,10 @@ components:
           description: Execution time of the last run in nanoseconds
         namespace:
           type: string
+        currentRunStartUnixMicro:
+          type: integer
+          format: int64
+          description: Start of the active run in Unix microseconds
         currentUUID:
           type: string
         lastRunUnix:
