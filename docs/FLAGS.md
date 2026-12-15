@@ -22,6 +22,7 @@ Environment variables only — no command-line flags.
 | `KH_PROM_LABEL_ALLOWLIST` | Comma-separated list of extra label keys to include (for example `severity,category`) | `severity,category` |
 | `KH_PROM_LABEL_DENYLIST` | Comma-separated list of extra label keys to exclude | unset |
 | `KH_PROM_LABEL_VALUE_MAX_LENGTH` | Maximum length for extra label values | `256` |
+| `KH_PROM_NAMESPACED_CHECK_LABEL` | Emit the `check` label as `<namespace>/<name>`, as Kuberhealthy v2 did | `false` |
 | `KH_TARGET_NAMESPACE` | Namespace Kuberhealthy operates in (blank for all) | `` |
 | `KH_DEFAULT_RUN_INTERVAL` | Default check run interval | `10m` |
 | `KH_CHECK_REPORT_URL` | Base URL used for check reports; `/check` is appended automatically | `http://kuberhealthy.<namespace>.svc.cluster.local` |
