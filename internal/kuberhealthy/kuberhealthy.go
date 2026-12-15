@@ -72,6 +72,9 @@ type Kuberhealthy struct {
 	ErrorPodRetentionTime time.Duration // time to retain failed checker pods before pruning
 	MaxCheckPodAge        time.Duration // age threshold for pruning stale checker pods
 
+	DefaultRunInterval  time.Duration // run interval for checks that don't set spec.runInterval
+	DefaultCheckTimeout time.Duration // timeout for checks that don't set spec.timeout
+
 	leaderMu      sync.Mutex
 	leaderContext context.Context
 	leaderCancel  context.CancelFunc
@@ -114,6 +117,8 @@ func New(ctx context.Context, checkClient client.Client, doneChan ...chan struct
 		MaxFailedPodCount:     defaultMaxFailedPods,
 		ErrorPodRetentionTime: 36 * time.Hour,
 		MaxCheckPodAge:        0,
+		DefaultRunInterval:    defaultRunInterval,
+		DefaultCheckTimeout:   defaultRunTimeout,
 		metricsSnapshot:       newControllerMetricsSnapshot(),
 		checkStarting:         make(map[types.NamespacedName]bool),
 		scheduleWake:          make(chan struct{}, 1),
@@ -206,6 +211,40 @@ func (kh *Kuberhealthy) SetCheckClient(checkClient client.Client) {
 // SetReportingURL configures the endpoint check pods should report status to.
 func (kh *Kuberhealthy) SetReportingURL(url string) {
 	kh.ReportingURL = url
+}
+
+// SetCheckDefaults configures the run interval and timeout used for checks that don't set their own.
+// Values that are zero or negative leave the current setting in place.
+func (kh *Kuberhealthy) SetCheckDefaults(runInterval time.Duration, checkTimeout time.Duration) {
+	// keep the current interval when the caller supplies an invalid one
+	if runInterval > 0 {
+		kh.DefaultRunInterval = runInterval
+	}
+
+	// keep the current timeout when the caller supplies an invalid one
+	if checkTimeout > 0 {
+		kh.DefaultCheckTimeout = checkTimeout
+	}
+}
+
+// defaultInterval returns the run interval for checks without spec.runInterval, falling back to the
+// built-in default when the instance was not configured.
+func (kh *Kuberhealthy) defaultInterval() time.Duration {
+	// instances built without New have no configured default
+	if kh.DefaultRunInterval <= 0 {
+		return defaultRunInterval
+	}
+	return kh.DefaultRunInterval
+}
+
+// defaultTimeout returns the timeout for checks without spec.timeout, falling back to the built-in
+// default when the instance was not configured.
+func (kh *Kuberhealthy) defaultTimeout() time.Duration {
+	// instances built without New have no configured default
+	if kh.DefaultCheckTimeout <= 0 {
+		return defaultRunTimeout
+	}
+	return kh.DefaultCheckTimeout
 }
 
 // setLeaderContext records the current leader context and marks this instance as leader.
@@ -498,7 +537,7 @@ func (kh *Kuberhealthy) runIntervalForCheck(u *unstructured.Unstructured) time.D
 		}
 		log.Errorf("invalid runInterval %q on check %s/%s", v, u.GetNamespace(), u.GetName())
 	}
-	return defaultRunInterval
+	return kh.defaultInterval()
 }
 
 // checkEventHandler wires HealthCheck watch events to controller handlers with a stable context.
@@ -847,7 +886,7 @@ func (kh *Kuberhealthy) checkTimeoutDuration(check *khapi.HealthCheck) time.Dura
 	if check.Spec.Timeout != nil && check.Spec.Timeout.Duration > 0 {
 		return check.Spec.Timeout.Duration
 	}
-	return defaultRunTimeout
+	return kh.defaultTimeout()
 }
 
 // IsReportAllowed returns true when a checker pod is still permitted to report its result via the /check endpoint.
@@ -1248,7 +1287,7 @@ func (kh *Kuberhealthy) cleanupPodsForCheck(check *khapi.HealthCheck) error {
 	ctx := kh.controllerContext()
 
 	// start from the default timeout so deadline math has a baseline
-	timeout := defaultRunTimeout
+	timeout := kh.defaultTimeout()
 
 	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(check)
 	if err == nil {

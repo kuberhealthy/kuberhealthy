@@ -58,7 +58,7 @@ func reportAllowed(check *khapi.HealthCheck, uuid string) bool {
 		return false
 	}
 
-	timeout := defaultReportTimeout
+	timeout := configuredReportTimeout()
 	if check.Spec.Timeout != nil && check.Spec.Timeout.Duration > 0 {
 		timeout = check.Spec.Timeout.Duration
 	}
@@ -950,7 +950,27 @@ func runIntervalForCheck(u *unstructured.Unstructured) time.Duration {
 		}
 		log.Errorf("invalid runInterval %q on check %s/%s", v, u.GetNamespace(), u.GetName())
 	}
-	return defaultRunInterval
+	return configuredRunInterval()
+}
+
+// configuredRunInterval returns the KH_DEFAULT_RUN_INTERVAL setting, or the built-in default when
+// no configuration is loaded.
+func configuredRunInterval() time.Duration {
+	// fall back when the config was not loaded or holds an invalid value
+	if GlobalConfig == nil || GlobalConfig.DefaultRunInterval <= 0 {
+		return defaultRunInterval
+	}
+	return GlobalConfig.DefaultRunInterval
+}
+
+// configuredReportTimeout returns the KH_DEFAULT_CHECK_TIMEOUT setting, or the built-in default when
+// no configuration is loaded.
+func configuredReportTimeout() time.Duration {
+	// fall back when the config was not loaded or holds an invalid value
+	if GlobalConfig == nil || GlobalConfig.DefaultCheckTimeout <= 0 {
+		return defaultReportTimeout
+	}
+	return GlobalConfig.DefaultCheckTimeout
 }
 
 // timeoutForCheck extracts the timeout duration from a check object when present.
