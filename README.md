@@ -7,7 +7,6 @@
 **Kuberhealthy is an operator for [synthetic monitoring](https://en.wikipedia.org/wiki/Synthetic_monitoring) and [continuous validation](https://en.wikipedia.org/wiki/Software_verification_and_validation). It ships metrics to Prometheus and enables you to package your synthetic monitoring as Kubernetes manifests.**
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Go Report Card](https://goreportcard.com/badge/github.com/kuberhealthy/kuberhealthy)](https://goreportcard.com/report/github.com/kuberhealthy/kuberhealthy)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/2822/badge)](https://bestpractices.coreinfrastructure.org/projects/2822)
 [![CI](https://github.com/kuberhealthy/kuberhealthy/actions/workflows/tests.yml/badge.svg)](https://github.com/kuberhealthy/kuberhealthy/actions/workflows/tests.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/kuberhealthy/kuberhealthy)](https://github.com/kuberhealthy/kuberhealthy/releases)
