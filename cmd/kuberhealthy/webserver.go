@@ -923,7 +923,7 @@ func getCurrentStatusForNamespaces(namespaces []string) health.State {
 			if err == nil && len(pods.Items) > 0 {
 				status.PodName = pods.Items[0].Name
 			}
-		} else if check.Status.LastRunUnix != 0 {
+		} else if check.Status.LastRunUnix != 0 && !check.Spec.SingleRun {
 			next := time.Unix(check.Status.LastRunUnix, 0).Add(runInterval)
 			status.NextRunUnix = next.Unix()
 		}
