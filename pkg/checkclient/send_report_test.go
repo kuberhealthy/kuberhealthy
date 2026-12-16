@@ -220,3 +220,55 @@ func TestReportGivesUpOnUnresponsiveServer(t *testing.T) {
 		t.Fatal("the report did not give up on an unresponsive server")
 	}
 }
+
+// TestReportRejectedStatus verifies a report kuberhealthy rejects is returned as an error,
+// and that only server errors and throttling are retried.
+func TestReportRejectedStatus(t *testing.T) {
+	origElapsed := maxElapsedTime
+	maxElapsedTime = 2 * time.Second
+	t.Cleanup(func() { maxElapsedTime = origElapsed })
+
+	tests := []struct {
+		name      string
+		status    int
+		wantCalls int
+	}{
+		{name: "bad request is not retried", status: http.StatusBadRequest, wantCalls: 1},
+		{name: "report after timeout is not retried", status: http.StatusGone, wantCalls: 1},
+		{name: "unsupported media type is not retried", status: http.StatusUnsupportedMediaType, wantCalls: 1},
+		{name: "throttled report is retried", status: http.StatusTooManyRequests, wantCalls: 2},
+		{name: "server error is retried", status: http.StatusServiceUnavailable, wantCalls: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			// reject every attempt so a retried status keeps failing until the window closes
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+
+			t.Setenv(envs.KHReportingURL, srv.URL+"/check")
+			t.Setenv(envs.KHRunUUID, "test-uuid")
+
+			err := ReportFailure([]string{"boom"})
+			if err == nil {
+				t.Fatalf("expected an error for status %d, got nil", tc.status)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.wantCalls == 1 && calls != 1 {
+				t.Fatalf("expected 1 request for status %d, got %d", tc.status, calls)
+			}
+			if tc.wantCalls > 1 && calls < tc.wantCalls {
+				t.Fatalf("expected status %d to be retried, got %d requests", tc.status, calls)
+			}
+		})
+	}
+}
