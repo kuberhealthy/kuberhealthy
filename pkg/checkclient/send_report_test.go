@@ -2,9 +2,12 @@ package checkclient
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,54 +224,118 @@ func TestReportGivesUpOnUnresponsiveServer(t *testing.T) {
 	}
 }
 
-// TestReportRejectedStatus verifies a report kuberhealthy rejects is returned as an error,
-// and that only server errors and throttling are retried.
+// TestReportRejectedStatus verifies a report kuberhealthy rejects is returned as an error with its
+// status code, and that only server errors and throttling are retried.
 func TestReportRejectedStatus(t *testing.T) {
 	origElapsed := maxElapsedTime
 	maxElapsedTime = 2 * time.Second
 	t.Cleanup(func() { maxElapsedTime = origElapsed })
 
+	reporters := map[string]func() error{
+		"success": ReportSuccess,
+		"failure": func() error { return ReportFailure([]string{"boom"}) },
+	}
 	tests := []struct {
-		name      string
-		status    int
-		wantCalls int
+		name    string
+		status  int
+		retried bool
 	}{
-		{name: "bad request is not retried", status: http.StatusBadRequest, wantCalls: 1},
-		{name: "report after timeout is not retried", status: http.StatusGone, wantCalls: 1},
-		{name: "unsupported media type is not retried", status: http.StatusUnsupportedMediaType, wantCalls: 1},
-		{name: "throttled report is retried", status: http.StatusTooManyRequests, wantCalls: 2},
-		{name: "server error is retried", status: http.StatusServiceUnavailable, wantCalls: 2},
+		{name: "bad request", status: http.StatusBadRequest},
+		{name: "report after timeout", status: http.StatusGone},
+		{name: "unsupported media type", status: http.StatusUnsupportedMediaType},
+		{name: "throttled", status: http.StatusTooManyRequests, retried: true},
+		{name: "server error", status: http.StatusServiceUnavailable, retried: true},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			calls := 0
-			// reject every attempt so a retried status keeps failing until the window closes
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				calls++
-				mu.Unlock()
-				w.WriteHeader(tc.status)
-			}))
-			t.Cleanup(srv.Close)
+	for reporterName, report := range reporters {
+		for _, tc := range tests {
+			t.Run(reporterName+"/"+tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				calls := 0
+				// reject every attempt so a retried status keeps failing until the window closes
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					calls++
+					mu.Unlock()
+					w.WriteHeader(tc.status)
+				}))
+				t.Cleanup(srv.Close)
 
-			t.Setenv(envs.KHReportingURL, srv.URL+"/check")
+				t.Setenv(envs.KHReportingURL, srv.URL+"/check")
+				t.Setenv(envs.KHRunUUID, "test-uuid")
+
+				assertStatusError(t, report(), tc.status)
+
+				mu.Lock()
+				defer mu.Unlock()
+				if !tc.retried && calls != 1 {
+					t.Fatalf("expected 1 request for status %d, got %d", tc.status, calls)
+				}
+				if tc.retried && calls < 2 {
+					t.Fatalf("expected status %d to be retried, got %d requests", tc.status, calls)
+				}
+			})
+		}
+	}
+}
+
+// TestReportRejectedStatusCloseError verifies a failure to close the response body does not hide
+// the rejected status or turn the rejection into a retry.
+func TestReportRejectedStatusCloseError(t *testing.T) {
+	origElapsed := maxElapsedTime
+	maxElapsedTime = 2 * time.Second
+	t.Cleanup(func() { maxElapsedTime = origElapsed })
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusGone, http.StatusUnsupportedMediaType} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			rt := &closeErrorTransport{status: status}
+			origTransport := http.DefaultTransport
+			http.DefaultTransport = rt
+			t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+			t.Setenv(envs.KHReportingURL, "http://kuberhealthy.invalid/check")
 			t.Setenv(envs.KHRunUUID, "test-uuid")
 
-			err := ReportFailure([]string{"boom"})
-			if err == nil {
-				t.Fatalf("expected an error for status %d, got nil", tc.status)
-			}
-
-			mu.Lock()
-			defer mu.Unlock()
-			if tc.wantCalls == 1 && calls != 1 {
-				t.Fatalf("expected 1 request for status %d, got %d", tc.status, calls)
-			}
-			if tc.wantCalls > 1 && calls < tc.wantCalls {
-				t.Fatalf("expected status %d to be retried, got %d requests", tc.status, calls)
+			assertStatusError(t, ReportFailure([]string{"boom"}), status)
+			if rt.calls != 1 {
+				t.Fatalf("expected 1 request for status %d, got %d", status, rt.calls)
 			}
 		})
 	}
+}
+
+// assertStatusError fails the test unless err reports the given HTTP status code.
+func assertStatusError(t *testing.T, err error, status int) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected an error for status %d, got nil", status)
+	}
+	if want := fmt.Sprintf("[%d]", status); !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not contain status %s", err, want)
+	}
+}
+
+// closeErrorTransport answers every request with a fixed status and a body that fails to close.
+type closeErrorTransport struct {
+	status int
+	calls  int
+}
+
+func (c *closeErrorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.calls++
+	return &http.Response{
+		StatusCode: c.status,
+		Status:     fmt.Sprintf("%d %s", c.status, http.StatusText(c.status)),
+		Body:       closeErrorBody{Reader: strings.NewReader("")},
+		Request:    r,
+	}, nil
+}
+
+// closeErrorBody is a response body whose Close always fails.
+type closeErrorBody struct {
+	io.Reader
+}
+
+func (closeErrorBody) Close() error {
+	return errors.New("close failed")
 }

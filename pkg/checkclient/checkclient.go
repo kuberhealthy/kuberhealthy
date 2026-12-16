@@ -159,11 +159,12 @@ func (r *reportSender) Attempt() error {
 	// anything other than a 2xx means kuberhealthy did not store the report
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		writeLog("ERROR: got a bad status code from kuberhealthy:", resp.StatusCode, resp.Status)
+		statusErr := fmt.Errorf("bad status code from kuberhealthy status reporting url: [%d] %s ", resp.StatusCode, resp.Status)
+		// the status decides what happens next, so a close error is only logged
 		closeErr := resp.Body.Close()
 		if closeErr != nil {
-			return fmt.Errorf("failed to close response body after bad status: %w", closeErr)
+			writeLog("ERROR: failed to close response body after bad status:", closeErr)
 		}
-		statusErr := fmt.Errorf("bad status code from kuberhealthy status reporting url: [%d] %s ", resp.StatusCode, resp.Status)
 		// a rejected report (bad uuid or payload, report after the timeout) fails the
 		// same way on every attempt, so only server errors and throttling are retried
 		if !retryableStatus(resp.StatusCode) {
