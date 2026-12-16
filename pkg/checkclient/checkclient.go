@@ -156,15 +156,21 @@ func (r *reportSender) Attempt() error {
 	if err != nil {
 		return err
 	}
-	// retry when kuberhealthy does not return a success or validation response
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusBadRequest {
+	// anything other than a 2xx means kuberhealthy did not store the report
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		writeLog("ERROR: got a bad status code from kuberhealthy:", resp.StatusCode, resp.Status)
-		// close the response body because we will retry the request
+		statusErr := fmt.Errorf("bad status code from kuberhealthy status reporting url: [%d] %s ", resp.StatusCode, resp.Status)
+		// the status decides what happens next, so a close error is only logged
 		closeErr := resp.Body.Close()
 		if closeErr != nil {
-			return fmt.Errorf("failed to close response body after bad status: %w", closeErr)
+			writeLog("ERROR: failed to close response body after bad status:", closeErr)
 		}
-		return fmt.Errorf("bad status code from kuberhealthy status reporting url: [%d] %s ", resp.StatusCode, resp.Status)
+		// a rejected report (bad uuid or payload, report after the timeout) fails the
+		// same way on every attempt, so only server errors and throttling are retried
+		if !retryableStatus(resp.StatusCode) {
+			return backoff.Permanent(statusErr)
+		}
+		return statusErr
 	}
 
 	// close successful responses because the caller does not inspect them
@@ -174,6 +180,11 @@ func (r *reportSender) Attempt() error {
 	}
 
 	return nil
+}
+
+// retryableStatus reports whether a failed report attempt with this status code is worth retrying.
+func retryableStatus(code int) bool {
+	return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests
 }
 
 // getKuberhealthyURL fetches the URL that we need to send our external checker
