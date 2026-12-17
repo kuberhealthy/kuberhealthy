@@ -1124,6 +1124,10 @@ func setCheckStatus(c client.Client, checkName string, checkNamespace string, ru
 
 	err = khapi.UpdateCheck(ctx, c, khCheck)
 	if err != nil {
+		// the check can be deleted between the read above and this write
+		if runUUID != "" && apierrors.IsNotFound(err) {
+			return errStaleReport
+		}
 		return fmt.Errorf("failed to update healthcheck status: %w", err)
 	}
 

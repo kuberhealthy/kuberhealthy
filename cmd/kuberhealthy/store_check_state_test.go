@@ -166,6 +166,31 @@ func (w *timeoutRaceStatusWriter) Update(ctx context.Context, obj client.Object,
 	return w.StatusWriter.Update(ctx, obj, opts...)
 }
 
+// deleteBeforeUpdateClient deletes the check right before its status update, the way a user
+// deleting the HealthCheck between the status read and write would.
+type deleteBeforeUpdateClient struct {
+	client.Client
+}
+
+// Status wraps the underlying status writer so the check is gone by the time it writes.
+func (c *deleteBeforeUpdateClient) Status() client.StatusWriter {
+	return &deleteBeforeUpdateStatusWriter{StatusWriter: c.Client.Status(), parent: c}
+}
+
+type deleteBeforeUpdateStatusWriter struct {
+	client.StatusWriter
+	parent *deleteBeforeUpdateClient
+}
+
+// Update deletes the object and then delegates, so the write returns NotFound.
+func (w *deleteBeforeUpdateStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	err := w.parent.Client.Delete(ctx, obj)
+	if err != nil {
+		return err
+	}
+	return w.StatusWriter.Update(ctx, obj, opts...)
+}
+
 // TestStoreCheckStateRejectsStaleRun verifies that a report is only stored while its run is still current.
 func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 	scheme := runtime.NewScheme()
@@ -244,6 +269,23 @@ func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		if !errors.Is(err, errStaleReport) {
+			t.Fatalf("expected errStaleReport, got %v", err)
+		}
+
+		var recreated khapi.HealthCheck
+		err = fakeClient.Get(context.Background(), nn, &recreated)
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected the deleted check to stay deleted, got %v", err)
+		}
+	})
+
+	t.Run("check deleted between the status read and write", func(t *testing.T) {
+		existing := newCheck("run-1")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
+		dc := &deleteBeforeUpdateClient{Client: fakeClient}
+
+		err := storeCheckState(dc, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
 		if !errors.Is(err, errStaleReport) {
 			t.Fatalf("expected errStaleReport, got %v", err)
 		}
