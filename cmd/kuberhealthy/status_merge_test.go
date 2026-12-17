@@ -51,7 +51,7 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(existing).WithStatusSubresource(existing).Build()
 
 	incoming := &khapi.HealthCheckStatus{OK: true, Errors: []string{}, CurrentUUID: ""}
-	err = setCheckStatus(cl, name, namespace, incoming)
+	err = setCheckStatus(cl, name, namespace, "", incoming)
 	if err != nil {
 		t.Fatalf("setCheckStatus returned error: %v", err)
 	}
