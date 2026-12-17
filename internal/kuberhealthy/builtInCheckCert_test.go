@@ -83,6 +83,59 @@ func TestCheckCertificateValidityUsesEarliestCertificate(t *testing.T) {
 	require.EqualError(t, err, `certificate "CN=cert-b" expires at 2026-01-03T00:00:00Z, in 48h0m0s, which is less than minCertificateValidity 168h0m0s`)
 }
 
+// TestCheckCertificateValidityIgnoresUnverifiedCertificates checks that an extra certificate the
+// server sends, but that isn't part of the verified chain, doesn't fail the check.
+func TestCheckCertificateValidityIgnoresUnverifiedCertificates(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// the server sends leaf, intermediate and an old cross-signed intermediate that expires soon
+	state := newCertTestState(now.Add(90*24*time.Hour), now.Add(365*24*time.Hour), now.Add(48*time.Hour))
+	root := &x509.Certificate{Subject: pkix.Name{CommonName: "root"}, NotAfter: now.Add(10 * 365 * 24 * time.Hour)}
+	state.VerifiedChains = [][]*x509.Certificate{{state.PeerCertificates[0], state.PeerCertificates[1], root}}
+
+	err := checkCertificateValidity(newCertTestProbe(7*24*time.Hour).MinCertificateValidity, state, now)
+	require.NoError(t, err)
+}
+
+// TestCheckCertificateValidityChecksVerifiedChain checks that a certificate expiring in the verified chain,
+// including the trusted root, still fails the check.
+func TestCheckCertificateValidityChecksVerifiedChain(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	state := newCertTestState(now.Add(90 * 24 * time.Hour))
+	root := &x509.Certificate{Subject: pkix.Name{CommonName: "root"}, NotAfter: now.Add(48 * time.Hour)}
+	state.VerifiedChains = [][]*x509.Certificate{{state.PeerCertificates[0], root}}
+
+	err := checkCertificateValidity(newCertTestProbe(7*24*time.Hour).MinCertificateValidity, state, now)
+	require.EqualError(t, err, `certificate "CN=root" expires at 2026-01-03T00:00:00Z, in 48h0m0s, which is less than minCertificateValidity 168h0m0s`)
+}
+
+// TestCheckCertificateValidityUsesLongestVerifiedChain checks that the endpoint counts as usable
+// while any verified chain is valid, and that the error names the chain that lasts longest.
+func TestCheckCertificateValidityUsesLongestVerifiedChain(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{Subject: pkix.Name{CommonName: "leaf"}, NotAfter: now.Add(90 * 24 * time.Hour)}
+	oldRoot := &x509.Certificate{Subject: pkix.Name{CommonName: "old-root"}, NotAfter: now.Add(24 * time.Hour)}
+	newRoot := &x509.Certificate{Subject: pkix.Name{CommonName: "new-root"}, NotAfter: now.Add(10 * 365 * 24 * time.Hour)}
+	shortRoot := &x509.Certificate{Subject: pkix.Name{CommonName: "short-root"}, NotAfter: now.Add(72 * time.Hour)}
+	minValidity := newCertTestProbe(7 * 24 * time.Hour).MinCertificateValidity
+
+	// one chain lasts long enough
+	state := &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains:   [][]*x509.Certificate{{leaf, oldRoot}, {leaf, newRoot}},
+	}
+	require.NoError(t, checkCertificateValidity(minValidity, state, now))
+
+	// no chain lasts long enough
+	state.VerifiedChains = [][]*x509.Certificate{{leaf, oldRoot}, {leaf, shortRoot}}
+	err := checkCertificateValidity(minValidity, state, now)
+	require.EqualError(t, err, `certificate "CN=short-root" expires at 2026-01-04T00:00:00Z, in 72h0m0s, which is less than minCertificateValidity 168h0m0s`)
+}
+
 // TestCheckCertificateValidityReportsExpired checks the error for a certificate that already expired.
 func TestCheckCertificateValidityReportsExpired(t *testing.T) {
 	t.Parallel()

@@ -447,8 +447,8 @@ func checkCertificateValidity(minCertificateValidity *metav1.Duration, state *tl
 		return errors.New("minCertificateValidity is set but the response was not served over TLS")
 	}
 
-	// the certificate that expires first decides how long the endpoint stays usable
-	cert := earliestExpiringCertificate(state.PeerCertificates)
+	// the certificate that expires first in the chain clients use decides how long the endpoint stays usable
+	cert := expiringCertificate(state)
 	remaining := cert.NotAfter.Sub(now)
 	minValidity := minCertificateValidity.Duration
 	if remaining >= minValidity {
@@ -463,6 +463,28 @@ func checkCertificateValidity(minCertificateValidity *metav1.Duration, state *tl
 	// report which certificate is about to expire and when
 	return fmt.Errorf("certificate %q expires at %s, in %s, which is less than minCertificateValidity %s",
 		cert.Subject.String(), cert.NotAfter.UTC().Format(time.RFC3339), remaining.Round(time.Second), minValidity)
+}
+
+// expiringCertificate returns the certificate whose expiry ends the endpoint's usable chain.
+// A server can send certificates that verification never uses, like an old cross-signed
+// intermediate, so once the chain was verified only the verified chains count. The endpoint
+// stays usable while any verified chain is valid, so the chain that lasts longest decides.
+// Without verification (insecureSkipVerify) every certificate the server sent is checked.
+func expiringCertificate(state *tls.ConnectionState) *x509.Certificate {
+	var latest *x509.Certificate
+	for _, chain := range state.VerifiedChains {
+		if len(chain) == 0 {
+			continue
+		}
+		earliest := earliestExpiringCertificate(chain)
+		if latest == nil || earliest.NotAfter.After(latest.NotAfter) {
+			latest = earliest
+		}
+	}
+	if latest != nil {
+		return latest
+	}
+	return earliestExpiringCertificate(state.PeerCertificates)
 }
 
 // earliestExpiringCertificate returns the certificate of the chain with the earliest expiry.
