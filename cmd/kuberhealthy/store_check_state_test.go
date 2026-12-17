@@ -58,7 +58,7 @@ func TestStoreCheckStateRetriesOnConflict(t *testing.T) {
 	cc := &conflictClient{Client: fakeClient}
 
 	status := &khapi.HealthCheckStatus{OK: true}
-	err = storeCheckState(cc, "conflict-check", "default", status)
+	err = storeCheckState(cc, "conflict-check", "default", "", status)
 	if err != nil {
 		t.Fatalf("storeCheckState returned error: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestStoreCheckStateRetryLimits(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
 			fc := &failingClient{Client: fakeClient, err: tc.err}
 
-			err := storeCheckState(fc, "limit-check", "default", &khapi.HealthCheckStatus{OK: true})
+			err := storeCheckState(fc, "limit-check", "default", "", &khapi.HealthCheckStatus{OK: true})
 			if err == nil {
 				t.Fatal("expected an error")
 			}
@@ -133,4 +133,143 @@ func TestStoreCheckStateRetryLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// timeoutRaceClient fails the first status update with a conflict after another writer has already
+// moved the check on, the way the timeout watcher does when it fails a run and clears its UUID.
+type timeoutRaceClient struct {
+	client.Client
+	updateCalls int
+	concurrent  func(client.Client) error
+}
+
+// Status wraps the underlying status writer so the test can interleave a concurrent update.
+func (c *timeoutRaceClient) Status() client.StatusWriter {
+	return &timeoutRaceStatusWriter{StatusWriter: c.Client.Status(), parent: c}
+}
+
+type timeoutRaceStatusWriter struct {
+	client.StatusWriter
+	parent *timeoutRaceClient
+}
+
+// Update applies the concurrent change and returns a conflict on the first call.
+func (w *timeoutRaceStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	w.parent.updateCalls++
+	if w.parent.updateCalls == 1 {
+		err := w.parent.concurrent(w.parent.Client)
+		if err != nil {
+			return err
+		}
+		return apierrors.NewConflict(khapi.GroupVersion.WithResource("healthchecks").GroupResource(), obj.GetName(), fmt.Errorf("the object has been modified"))
+	}
+	return w.StatusWriter.Update(ctx, obj, opts...)
+}
+
+// TestStoreCheckStateRejectsStaleRun verifies that a report is only stored while its run is still current.
+func TestStoreCheckStateRejectsStaleRun(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := khapi.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+	nn := types.NamespacedName{Name: "stale-check", Namespace: "default"}
+	timeoutMessage := "check run run-1 timed out after 30s"
+
+	newCheck := func(currentUUID string) *khapi.HealthCheck {
+		return &khapi.HealthCheck{
+			ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+			Status: khapi.HealthCheckStatus{
+				OK:           true,
+				CurrentUUID:  currentUUID,
+				SuccessCount: 3,
+			},
+		}
+	}
+	failRun := func(c client.Client) error {
+		check, err := khapi.GetCheck(context.Background(), c, nn)
+		if err != nil {
+			return err
+		}
+		check.SetCheckExecutionError([]string{timeoutMessage})
+		check.SetNotOK()
+		check.Status.FailureCount++
+		check.Status.CurrentUUID = ""
+		return c.Status().Update(context.Background(), check)
+	}
+
+	t.Run("run timed out while the report was being stored", func(t *testing.T) {
+		existing := newCheck("run-1")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
+		rc := &timeoutRaceClient{Client: fakeClient, concurrent: failRun}
+
+		err := storeCheckState(rc, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		if !errors.Is(err, errStaleReport) {
+			t.Fatalf("expected errStaleReport, got %v", err)
+		}
+
+		var updated khapi.HealthCheck
+		if err := fakeClient.Get(context.Background(), nn, &updated); err != nil {
+			t.Fatalf("failed to get healthcheck: %v", err)
+		}
+		if updated.Status.OK || len(updated.Status.Errors) != 1 || updated.Status.Errors[0] != timeoutMessage {
+			t.Fatalf("timeout failure was overwritten: %+v", updated.Status)
+		}
+		if updated.Status.SuccessCount != 3 || updated.Status.FailureCount != 1 {
+			t.Fatalf("run counted twice: success=%d failure=%d", updated.Status.SuccessCount, updated.Status.FailureCount)
+		}
+	})
+
+	t.Run("a newer run already started", func(t *testing.T) {
+		existing := newCheck("run-2")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
+
+		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: false, Errors: []string{"late"}})
+		if !errors.Is(err, errStaleReport) {
+			t.Fatalf("expected errStaleReport, got %v", err)
+		}
+
+		var updated khapi.HealthCheck
+		if err := fakeClient.Get(context.Background(), nn, &updated); err != nil {
+			t.Fatalf("failed to get healthcheck: %v", err)
+		}
+		if updated.Status.CurrentUUID != "run-2" {
+			t.Fatalf("newer run uuid was cleared, got %q", updated.Status.CurrentUUID)
+		}
+		if !updated.Status.OK || updated.Status.FailureCount != 0 {
+			t.Fatalf("late report was applied: %+v", updated.Status)
+		}
+	})
+
+	t.Run("check deleted while the run was reporting", func(t *testing.T) {
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		if !errors.Is(err, errStaleReport) {
+			t.Fatalf("expected errStaleReport, got %v", err)
+		}
+
+		var recreated khapi.HealthCheck
+		err = fakeClient.Get(context.Background(), nn, &recreated)
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected the deleted check to stay deleted, got %v", err)
+		}
+	})
+
+	t.Run("current run is stored", func(t *testing.T) {
+		existing := newCheck("run-1")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithStatusSubresource(existing).Build()
+
+		err := storeCheckState(fakeClient, nn.Name, nn.Namespace, "run-1", &khapi.HealthCheckStatus{OK: true})
+		if err != nil {
+			t.Fatalf("storeCheckState returned error: %v", err)
+		}
+
+		var updated khapi.HealthCheck
+		if err := fakeClient.Get(context.Background(), nn, &updated); err != nil {
+			t.Fatalf("failed to get healthcheck: %v", err)
+		}
+		if updated.Status.CurrentUUID != "" || updated.Status.SuccessCount != 4 {
+			t.Fatalf("report not stored: %+v", updated.Status)
+		}
+	})
 }
