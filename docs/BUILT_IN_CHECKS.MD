@@ -64,7 +64,7 @@ spec:
 | `bodyRegex` | none | A [Go regular expression](https://pkg.go.dev/regexp/syntax) the body must match. |
 | `headers` | none | Headers added to the request. |
 | `insecureSkipVerify` | `false` | Skip TLS certificate verification. |
-| `minCertificateValidity` | none | For an HTTPS URL, fail if any served certificate expires sooner than this non-negative Go duration (for example `168h` for seven days). |
+| `minCertificateValidity` | none | For an HTTPS URL, fail unless at least one verified chain, root included, stays valid for this non-negative Go duration (for example `168h` for seven days). With `insecureSkipVerify` every certificate the server sends has to. |
 | `maxResponseTime` | none | Fail if the response headers take longer than this non-negative Go duration to arrive (for example `2s`). |
 
 Redirects are followed, and the status code of the final response is checked. When `bodyContains` or `bodyRegex` is set, only the first 1 MiB of the body is read, so put the marker near the start of large responses. If both are set, both have to match.
@@ -136,7 +136,7 @@ spec:
 | `tls` | `false` | Complete a TLS handshake after connecting. |
 | `serverName` | host in `address` | Name sent with SNI and checked against the certificate. |
 | `insecureSkipVerify` | `false` | Skip TLS certificate verification. |
-| `minCertificateValidity` | none | Fail if any certificate served in the handshake expires sooner than this non-negative Go duration. |
+| `minCertificateValidity` | none | Fail unless at least one verified chain from the handshake, root included, stays valid for this non-negative Go duration. With `insecureSkipVerify` every certificate the server sends has to. |
 
 The check passes when the connection opens, and Kuberhealthy closes it right away. It doesn't send any data, so it tells you the port is reachable, not that the service behind it works.
 

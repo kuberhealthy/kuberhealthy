@@ -3653,7 +3653,7 @@ spec:
                       description: MaxResponseTime fails the check when the response headers take longer than this to arrive.
                       type: string
                     minCertificateValidity:
-                      description: MinCertificateValidity fails the check when a certificate served for an https URL expires sooner than this.
+                      description: MinCertificateValidity fails the check when no verified chain for an https URL, root included, stays valid this long. With insecureSkipVerify every certificate the server sends has to.
                       type: string
                   required:
                     - url
@@ -3682,7 +3682,7 @@ spec:
                       description: InsecureSkipVerify disables TLS certificate verification.
                       type: boolean
                     minCertificateValidity:
-                      description: MinCertificateValidity fails the check when a certificate served in the handshake expires sooner than this.
+                      description: MinCertificateValidity fails the check when no verified chain from the handshake, root included, stays valid this long. With insecureSkipVerify every certificate the server sends has to.
                       type: string
                   required:
                     - address
