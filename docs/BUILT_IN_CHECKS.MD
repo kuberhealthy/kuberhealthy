@@ -102,7 +102,7 @@ Header values are stored in the `HealthCheck` in plain text, and anyone who can 
 
 ### Checking certificate expiry
 
-Require every certificate served by the final HTTPS endpoint, including intermediates, to remain valid for at least seven days:
+Require the certificate chain of the final HTTPS endpoint, including its trusted root, to remain valid for at least seven days:
 
 ```yaml
 apiVersion: kuberhealthy.github.io/v2
@@ -118,7 +118,7 @@ spec:
     minCertificateValidity: 168h
 ```
 
-Normal TLS verification remains enabled. `insecureSkipVerify: true` disables trust and hostname verification but does not disable the expiry threshold. A value of `0s` rejects already-expired certificates; negative durations are rejected. The field requires an HTTPS URL, and a redirect ending on HTTP fails because there is no certificate to inspect. This checks the certificates the server sends, not an independently fetched certificate chain.
+Normal TLS verification remains enabled, so the check passes as long as one verified chain, from the leaf up to its trusted root, stays valid for the whole `minCertificateValidity`. Extra certificates the server sends that aren't part of a verified chain, such as an old cross-signed intermediate, don't count. `insecureSkipVerify: true` disables trust and hostname verification but does not disable the expiry threshold; with it, every certificate the server sends has to meet the minimum. A value of `0s` rejects already-expired certificates; negative durations are rejected. The field requires an HTTPS URL, and a redirect ending on HTTP fails because there is no certificate to inspect.
 
 ## TCP checks
 
