@@ -61,13 +61,16 @@ func WaitForNodeAge(ctx context.Context, client *kubernetes.Clientset, nodeName 
 		return nil
 	}
 
+	// wait for the rest of the minimum age, or stop early when the context ends
+	sleepDuration := minNodeAge - nodeAge
+	log.Debugln("Node is new. Sleeping for:", sleepDuration, "until node reaches minNodeAge:", minNodeAge)
+	timer := time.NewTimer(sleepDuration)
+	defer timer.Stop()
+
 	select {
 	case <-ctx.Done():
 		return errors.New("context cancelled waiting for node to reach minNodeAge")
-	default:
-		sleepDuration := minNodeAge - nodeAge
-		log.Debugln("Node is new. Sleeping for:", sleepDuration, "until node reaches minNodeAge:", minNodeAge)
-		time.Sleep(sleepDuration)
+	case <-timer.C:
 	}
 	return nil
 }
