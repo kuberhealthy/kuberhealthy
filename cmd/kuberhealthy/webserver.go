@@ -14,6 +14,7 @@ import (
 	yaml "github.com/ghodss/yaml"
 	"github.com/google/uuid"
 	"github.com/kuberhealthy/kuberhealthy/v3/internal/health"
+	"github.com/kuberhealthy/kuberhealthy/v3/internal/kuberhealthy"
 	"github.com/kuberhealthy/kuberhealthy/v3/internal/metrics"
 	khapi "github.com/kuberhealthy/kuberhealthy/v3/pkg/api"
 	log "github.com/sirupsen/logrus"
@@ -810,16 +811,16 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
-	// checkRunDuration := time.Duration(0).String()
-
-	// checkDetails := stateReflector.CurrentStatus().CheckDetails
-	// checkRunDuration = checkDetails[podReport.Namespace+"/"+podReport.Name].RunDuration
+	// compute the run duration from the checker pod's sub-second start annotation, falling back to lastRunUnix
+	runDuration, hasDuration := computeCheckRunDuration(ctx, clientForCheck, healthCheck, podReport.Namespace, podReport.UUID, time.Now())
 
 	// create a details object from our incoming status report before storing it on the healthcheck status field
 	details := &khapi.HealthCheckStatus{}
 	details.Errors = state.Errors
 	details.OK = state.OK
-	// details.RunDuration = checkRunDuration
+	if hasDuration {
+		details.LastRunDuration = runDuration
+	}
 	details.Namespace = podReport.Namespace
 	// clear the UUID so that the scheduler can start the next run
 	details.CurrentUUID = ""
@@ -834,11 +835,15 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 		log.Println("webserver:", requestID, "failed to store check state for %s: %w", podReport.Name, err)
 		return fmt.Errorf("failed to store check state for %s: %w", podReport.Name, err)
 	}
+	if hasDuration && Globals.kh != nil {
+		Globals.kh.RecordCheckExecutionDuration(podReport.Namespace, podReport.Name, runDuration)
+	}
 	log.WithFields(log.Fields{
 		"namespace": podReport.Namespace,
 		"name":      podReport.Name,
 		"ok":        state.OK,
 		"errors":    state.Errors,
+		"duration":  runDuration,
 	}).Info("checker pod reported")
 
 	if healthCheck != nil && Globals.kh != nil && Globals.kh.Recorder != nil {
@@ -1082,6 +1087,11 @@ func setCheckStatus(c client.Client, checkName string, checkNamespace string, in
 		// clearing currentUUID when a run completes is critical for re-scheduling
 		khCheck.Status.CurrentUUID = incoming.CurrentUUID
 
+		// persist computed run duration when provided while preserving any prior value otherwise
+		if incoming.LastRunDuration > 0 {
+			khCheck.Status.LastRunDuration = incoming.LastRunDuration
+		}
+
 		// track consecutive failures similarly to internal controller helpers
 		if incoming.OK {
 			khCheck.Status.ConsecutiveFailures = 0
@@ -1109,4 +1119,42 @@ func setCheckStatus(c client.Client, checkName string, checkNamespace string, in
 	}
 
 	return nil
+}
+
+// computeCheckRunDuration calculates elapsed execution time for a reporting checker pod.
+// It prefers the sub-second RFC3339Nano start annotation placed on the checker pod at start time,
+// and falls back to the HealthCheck status lastRunUnix timestamp when the pod annotation is absent.
+func computeCheckRunDuration(ctx context.Context, c client.Client, healthCheck *khapi.HealthCheck, namespace string, runUUID string, now time.Time) (time.Duration, bool) {
+	// look up the checker pod for this run to read its sub-second start timestamp annotation
+	if c != nil && runUUID != "" && namespace != "" {
+		pods := &v1.PodList{}
+		err := c.List(ctx, pods,
+			client.InNamespace(namespace),
+			client.MatchingLabels{kuberhealthy.RunUUIDLabel: runUUID},
+		)
+		if err == nil && len(pods.Items) > 0 {
+			rawStart := pods.Items[0].Annotations[kuberhealthy.StartTimeAnnotation]
+			if rawStart != "" {
+				parsedStart, parseErr := time.Parse(time.RFC3339Nano, rawStart)
+				if parseErr == nil {
+					duration := now.Sub(parsedStart)
+					if duration < 0 {
+						duration = 0
+					}
+					return duration, true
+				}
+			}
+		}
+	}
+
+	// fall back to the HealthCheck status lastRunUnix when the pod annotation is unavailable
+	if healthCheck != nil && healthCheck.Status.LastRunUnix > 0 {
+		duration := now.Sub(time.Unix(healthCheck.Status.LastRunUnix, 0))
+		if duration < 0 {
+			duration = 0
+		}
+		return duration, true
+	}
+
+	return 0, false
 }

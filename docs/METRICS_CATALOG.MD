@@ -31,6 +31,9 @@ Prometheus metrics exported by Kuberhealthy v3. Metric names and labels are stab
 | `kuberhealthy_check_run_duration_seconds_bucket` | histogram | `le` | Distribution of last run durations across checks. |
 | `kuberhealthy_check_run_duration_seconds_sum` | histogram | none | Sum of last run durations across checks. |
 | `kuberhealthy_check_run_duration_seconds_count` | histogram | none | Count of checks included in the histogram. |
+| `kuberhealthy_check_execution_duration_seconds_bucket` | histogram | `check`, `namespace`, `le` | Cumulative distribution of completed check execution durations in seconds. |
+| `kuberhealthy_check_execution_duration_seconds_sum` | histogram | `check`, `namespace` | Cumulative sum of completed check execution durations in seconds. |
+| `kuberhealthy_check_execution_duration_seconds_count` | histogram | `check`, `namespace` | Cumulative count of completed check runs recorded by this controller replica. |
 
 ## Notes
 
