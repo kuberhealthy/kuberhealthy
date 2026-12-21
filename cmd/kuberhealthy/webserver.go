@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -825,7 +826,12 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 	details.CurrentUUID = ""
 	// since the check is validated, we can proceed to update the status now
 	log.Println("webserver:", requestID, "Setting check with name", podReport.Name, "in namespace", podReport.Namespace, "to 'OK' state:", details.OK, "uuid", details.CurrentUUID)
-	err = storeCheckStateFunc(Globals.khClient, podReport.Name, podReport.Namespace, details)
+	err = storeCheckStateFunc(Globals.khClient, podReport.Name, podReport.Namespace, podReport.UUID, details)
+	if errors.Is(err, errStaleReport) {
+		w.WriteHeader(http.StatusGone)
+		log.Println("webserver:", requestID, "Rejected report for a run that is no longer current for", podReport.Namespace, podReport.Name)
+		return nil
+	}
 	if err != nil {
 		if healthCheck != nil && Globals.kh != nil && Globals.kh.Recorder != nil {
 			Globals.kh.Recorder.Eventf(healthCheck, v1.EventTypeWarning, "CheckReportFailed", "failed to store check state: %v", err)
@@ -1023,20 +1029,27 @@ func findCheckByUUID(ctx context.Context, uuid string) (*khapi.HealthCheck, erro
 	return nil, nil
 }
 
-// storeCheckState stores the healthcheck status on its cluster CRD.
-func storeCheckState(c client.Client, checkName string, checkNamespace string, healthCheckStatus *khapi.HealthCheckStatus) error {
-	// ensure the CRD resource exists
-	err := ensureCheckResourceExists(c, checkName, checkNamespace)
-	if err != nil {
-		return err
+// errStaleReport is returned when a report belongs to a run that is no longer the check's current run,
+// for example because the run timed out or another report for it was already stored.
+var errStaleReport = errors.New("report is for a run that is no longer current")
+
+// storeCheckState stores the healthcheck status on its cluster CRD. When runUUID is set, the status is
+// only stored while that run is still the check's current run; otherwise errStaleReport is returned.
+func storeCheckState(c client.Client, checkName string, checkNamespace string, runUUID string, healthCheckStatus *khapi.HealthCheckStatus) error {
+	// ensure the CRD resource exists, but never recreate a check that was deleted while a run was reporting
+	if runUUID == "" {
+		err := ensureCheckResourceExists(c, checkName, checkNamespace)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Put the status on the CRD. Other writers (the controller, or another
 	// report for the same check) can update the object between our get and
 	// update, so setCheckStatus re-reads it and reapplies the change on a
 	// resource version conflict.
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		return setCheckStatus(c, checkName, checkNamespace, healthCheckStatus)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		return setCheckStatus(c, checkName, checkNamespace, runUUID, healthCheckStatus)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to update healthcheck status for check %s in namespace %s: %w", checkName, checkNamespace, err)
@@ -1067,8 +1080,9 @@ func ensureCheckResourceExists(c client.Client, checkName string, checkNamespace
 	return nil
 }
 
-// setCheckStatus sets the status on the healthcheck custom resource.
-func setCheckStatus(c client.Client, checkName string, checkNamespace string, incoming *khapi.HealthCheckStatus) error {
+// setCheckStatus sets the status on the healthcheck custom resource. When runUUID is set, the status is
+// only applied if that run is still the check's current run.
+func setCheckStatus(c client.Client, checkName string, checkNamespace string, runUUID string, incoming *khapi.HealthCheckStatus) error {
 	if c == nil {
 		return fmt.Errorf("kubernetes client not initialized")
 	}
@@ -1077,7 +1091,16 @@ func setCheckStatus(c client.Client, checkName string, checkNamespace string, in
 	nn := types.NamespacedName{Name: checkName, Namespace: checkNamespace}
 	khCheck, err := khapi.GetCheck(ctx, c, nn)
 	if err != nil {
+		if runUUID != "" && apierrors.IsNotFound(err) {
+			return errStaleReport
+		}
 		return fmt.Errorf("failed to get healthcheck: %w", err)
+	}
+
+	// The run can time out, or another report for it can land, after the report handler validated it.
+	// This runs again on every conflict retry, so a result is never applied to a different run.
+	if runUUID != "" && khCheck.Status.CurrentUUID != runUUID {
+		return errStaleReport
 	}
 
 	// Merge the incoming status onto the existing status to avoid wiping
@@ -1121,6 +1144,10 @@ func setCheckStatus(c client.Client, checkName string, checkNamespace string, in
 
 	err = khapi.UpdateCheck(ctx, c, khCheck)
 	if err != nil {
+		// the check can be deleted between the read above and this write
+		if runUUID != "" && apierrors.IsNotFound(err) {
+			return errStaleReport
+		}
 		return fmt.Errorf("failed to update healthcheck status: %w", err)
 	}
 
