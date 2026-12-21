@@ -629,8 +629,8 @@ var (
 )
 
 // prometheusMetricsHandler is a handler for all prometheus metrics requests
-func prometheusMetricsHandler(w http.ResponseWriter, _ *http.Request) error {
-	state := getCurrentState([]string{})
+func prometheusMetricsHandler(w http.ResponseWriter, r *http.Request) error {
+	state := getCurrentState(r.Context(), []string{})
 
 	m := metrics.GenerateMetrics(state, GlobalConfig.PromMetricsConfig)
 	// write summarized health check results back to caller
@@ -687,7 +687,7 @@ func healthCheckHandler(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// fetch the current status from our healthcheck resources
-	state := getCurrentState(namespaces)
+	state := getCurrentState(r.Context(), namespaces)
 
 	// write summarized health check results back to caller
 	err = state.WriteHTTPStatusResponse(w)
@@ -865,14 +865,15 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 // their CRD objects and returns the summary as a health.State. Without a requested namespace,
 // this will return the state of ALL found checks.
 // Failures to fetch CRD state return an error.
-func getCurrentState(namespaces []string) health.State {
-	return getCurrentStatusForNamespaces(namespaces)
+func getCurrentState(ctx context.Context, namespaces []string) health.State {
+	return getCurrentStatusForNamespaces(ctx, namespaces)
 }
 
 // getCurrentState fetches the current state of all checks from the requested namespaces
 // their CRD objects and returns the summary as a health.State.
-// Failures to fetch CRD state return an error.
-func getCurrentStatusForNamespaces(namespaces []string) health.State {
+// Failures to fetch CRD state return an error. The list is bound to ctx, so a caller that
+// gives up (a probe or scrape timing out) doesn't leave the request blocked on the API server.
+func getCurrentStatusForNamespaces(ctx context.Context, namespaces []string) health.State {
 	state := health.NewState()
 	if Globals.khClient == nil {
 		state.OK = false
@@ -880,7 +881,6 @@ func getCurrentStatusForNamespaces(namespaces []string) health.State {
 		return state
 	}
 
-	ctx := context.Background()
 	uList := &unstructured.UnstructuredList{}
 	uList.SetGroupVersionKind(khapi.GroupVersion.WithKind("HealthCheckList"))
 	var opts []client.ListOption
