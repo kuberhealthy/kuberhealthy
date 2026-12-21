@@ -55,6 +55,7 @@ func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("KH_PROM_LABEL_ALLOWLIST", "severity,category,run_uuid")
 	t.Setenv("KH_PROM_LABEL_DENYLIST", "category")
 	t.Setenv("KH_PROM_LABEL_VALUE_MAX_LENGTH", "64")
+	t.Setenv("KH_PROM_NAMESPACED_CHECK_LABEL", "true")
 	t.Setenv("KH_TARGET_NAMESPACE", "testing")
 	t.Setenv("KH_DEFAULT_RUN_INTERVAL", "3m")
 	t.Setenv("KH_CHECK_REPORT_URL", "http://example.com:9000")
@@ -105,6 +106,9 @@ func TestLoadFromEnv(t *testing.T) {
 	}
 	if cfg.PromMetricsConfig.LabelValueMaxLength != 64 {
 		t.Errorf("PromMetricsConfig.LabelValueMaxLength parsed incorrectly: %d", cfg.PromMetricsConfig.LabelValueMaxLength)
+	}
+	if !cfg.PromMetricsConfig.NamespacedCheckLabel {
+		t.Errorf("PromMetricsConfig.NamespacedCheckLabel parsed incorrectly")
 	}
 	if cfg.TargetNamespace != "testing" {
 		t.Errorf("TargetNamespace parsed incorrectly: %s", cfg.TargetNamespace)
