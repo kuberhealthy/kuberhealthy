@@ -168,7 +168,7 @@ spec:
 - `bodyRegex`: a regular expression the response body must match
 - `headers`: headers added to the request
 - `insecureSkipVerify`: skip TLS certificate verification
-- `minCertificateValidity`: for `https://` URLs, fail when a certificate the server sends expires sooner than this duration, e.g. `168h`. The leaf and any intermediates are checked, and the error names the certificate that expires first.
+- `minCertificateValidity`: for `https://` URLs, fail unless at least one verified chain (leaf, intermediates and root) stays valid this long, e.g. `168h`. Extra certificates the server sends outside a verified chain, like an old cross-signed intermediate, don't count. With `insecureSkipVerify` every certificate the server sends is checked. The error names the certificate that expires first.
 - `maxResponseTime`: fail when the response headers take longer than this duration to arrive, e.g. `2s`. The body is not included in the time.
 
 ### `spec.tcp`
@@ -177,7 +177,7 @@ spec:
 - `tls`: also complete a TLS handshake after connecting
 - `serverName`: the name sent with SNI and verified against the certificate, defaults to the host in `address`
 - `insecureSkipVerify`: skip TLS certificate verification
-- `minCertificateValidity`: fail when a certificate served in the handshake expires sooner than this duration, e.g. `168h`
+- `minCertificateValidity`: fail unless at least one verified chain from the handshake, root included, stays valid this long, e.g. `168h`. With `insecureSkipVerify` every certificate the server sends is checked
 
 `serverName`, `insecureSkipVerify` and `minCertificateValidity` need `tls: true`.
 

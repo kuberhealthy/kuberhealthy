@@ -82,7 +82,7 @@ type HTTPCheck struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	// InsecureSkipVerify disables TLS certificate verification.
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
-	// MinCertificateValidity fails the check when a certificate served for an https URL expires sooner than this.
+	// MinCertificateValidity fails the check when no verified chain for an https URL, root included, stays valid this long. With insecureSkipVerify every certificate the server sends has to.
 	MinCertificateValidity *metav1.Duration `json:"minCertificateValidity,omitempty"`
 	// MaxResponseTime fails the check when the response headers take longer than this to arrive.
 	MaxResponseTime *metav1.Duration `json:"maxResponseTime,omitempty"`
@@ -98,7 +98,7 @@ type TCPCheck struct {
 	ServerName string `json:"serverName,omitempty"`
 	// InsecureSkipVerify disables TLS certificate verification.
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
-	// MinCertificateValidity fails the check when a certificate served in the handshake expires sooner than this.
+	// MinCertificateValidity fails the check when no verified chain from the handshake, root included, stays valid this long. With insecureSkipVerify every certificate the server sends has to.
 	MinCertificateValidity *metav1.Duration `json:"minCertificateValidity,omitempty"`
 }
 
