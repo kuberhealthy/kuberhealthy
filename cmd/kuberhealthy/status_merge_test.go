@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/kuberhealthy/kuberhealthy/v3/internal/health"
+	"github.com/kuberhealthy/kuberhealthy/v3/internal/metrics"
 	khapi "github.com/kuberhealthy/kuberhealthy/v3/pkg/api"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -91,5 +93,59 @@ func TestSetCheckStatusMergesAndClearsUUID(t *testing.T) {
 	}
 	if updated.Status.Namespace != namespace {
 		t.Fatalf("status namespace not defaulted, got %q want %q", updated.Status.Namespace, namespace)
+	}
+}
+
+// TestSetCheckStatusClearsUnmeasurableDuration verifies that a completed run
+// cannot publish the previous run's duration when its start time is unusable.
+func TestSetCheckStatusClearsUnmeasurableDuration(t *testing.T) {
+	// Use fixed timestamps so clock skew is independent of test execution time.
+	startedAt := time.Unix(1700000000, 900000000)
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	key := types.NamespacedName{Name: "pod-check", Namespace: "default"}
+
+	for _, tc := range []struct {
+		name        string
+		lastRunUnix int64
+		startMicros int64
+	}{
+		{name: "receiver clock 30 ms behind start", lastRunUnix: startedAt.Unix(), startMicros: startedAt.UnixMicro()},
+		{name: "missing start time"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The active run still has the preceding run's 42-second duration.
+			check := &khapi.HealthCheck{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Status: khapi.HealthCheckStatus{
+					CurrentUUID:              "active-run",
+					LastRunUnix:              tc.lastRunUnix,
+					CurrentRunStartUnixMicro: tc.startMicros,
+					LastRunDuration:          42 * time.Second,
+				},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).Build()
+			report := checkReport{
+				pod:        PodReportInfo{Name: key.Name, Namespace: key.Namespace, UUID: check.CurrentUUID()},
+				result:     health.Report{OK: true},
+				receivedAt: startedAt.Add(-30 * time.Millisecond),
+			}
+			require.NoError(t, setCheckStatus(cl, report))
+
+			// Accept the result and retire the run even without a valid measurement.
+			var updated khapi.HealthCheck
+			require.NoError(t, cl.Get(t.Context(), key, &updated))
+			require.True(t, updated.Status.OK)
+			require.Empty(t, updated.CurrentUUID())
+			require.Zero(t, updated.Status.CurrentRunStartUnixMicro)
+			require.Equal(t, tc.lastRunUnix, updated.Status.LastRunUnix)
+			require.Zero(t, updated.Status.LastRunDuration)
+
+			// The gauge must reflect the reset duration on the next scrape.
+			state := health.NewState()
+			state.CheckDetails[key.Name] = health.CheckDetail{HealthCheckStatus: updated.Status}
+			scrape := metrics.GenerateMetrics(state, metrics.PromMetricsConfig{})
+			require.Contains(t, scrape, "kuberhealthy_check_duration_seconds{check=\"pod-check\",namespace=\"default\"} 0.000000\n")
+		})
 	}
 }

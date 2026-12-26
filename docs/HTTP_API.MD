@@ -34,6 +34,8 @@ Set `Content-Type: application/json`.
 After accepting a checker pod's result, Kuberhealthy records the elapsed time
 from the controller's run start to receipt of the report. The
 `kuberhealthy_check_duration_seconds` gauge exposes this value in seconds.
+If the start time is missing or later than the receipt time, the gauge reports
+zero for that run.
 
 ## Manual run and log access
 

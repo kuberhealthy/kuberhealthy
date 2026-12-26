@@ -47,9 +47,10 @@ Four primary flows starting in `cmd/kuberhealthy`:
 1. Check pods submit their status to the `/check` endpoint on the HTTP server.
 2. `checkReportHandler` validates the payload and verifies the run UUID.
 3. The report status update rechecks the UUID and records the result and elapsed
-   time from the stored run start to receipt of the report. It clears the UUID
-   so the scheduler can start the next run. The Prometheus exporter reads the
-   stored duration.
+   time from the stored run start to receipt of the report. If the start time
+   is missing or later than receipt, the update resets the duration to zero.
+   It clears the UUID so the scheduler can start the next run. The Prometheus
+   exporter reads the stored duration.
 
 ## Pod Reaping
 

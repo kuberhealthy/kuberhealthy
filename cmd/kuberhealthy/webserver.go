@@ -1069,6 +1069,9 @@ func setCheckStatus(c client.Client, report checkReport) error {
 	if status.CurrentRunStartUnixMicro > 0 {
 		startedAt = time.UnixMicro(status.CurrentRunStartUnixMicro)
 	}
+
+	// A missing start or clock skew between replicas must not carry over the previous run's duration.
+	status.LastRunDuration = 0
 	if startedAt.Unix() > 0 && !startedAt.After(report.receivedAt) {
 		status.LastRunDuration = report.receivedAt.Sub(startedAt)
 	}
