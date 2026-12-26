@@ -37,6 +37,7 @@ func TestCheckPodSpec(t *testing.T) {
 			UID:       types.UID("abc123"),
 		},
 		Status: khapi.HealthCheckStatus{
+			CurrentUUID: "pod-run",
 			LastRunUnix: time.Date(2026, 1, 14, 5, 0, 0, 0, time.UTC).Unix(),
 		},
 		Spec: khapi.HealthCheckSpec{
@@ -157,7 +158,7 @@ func TestIsStarted(t *testing.T) {
 	require.False(t, kh.IsStarted())
 }
 
-// TestSetFreshUUID ensures a new UUID is written to the check status.
+// TestSetFreshUUID ensures a new UUID and start time are written to the check status.
 func TestSetFreshUUID(t *testing.T) {
 	t.Parallel()
 	scheme := runtime.NewScheme()
@@ -175,11 +176,16 @@ func TestSetFreshUUID(t *testing.T) {
 	kh := New(context.Background(), cl)
 
 	nn := types.NamespacedName{Namespace: check.Namespace, Name: check.Name}
-	require.NoError(t, kh.setFreshUUID(nn))
+	started := time.Now()
+	previous, err := kh.setFreshUUID(nn, "test-run", started)
+	require.NoError(t, err)
+	require.Zero(t, previous)
 
 	fetched, err := kh.readCheck(nn)
 	require.NoError(t, err)
 	require.NotEmpty(t, fetched.CurrentUUID())
+	require.Equal(t, started.Unix(), fetched.Status.LastRunUnix)
+	require.Equal(t, started.UnixMicro(), fetched.Status.CurrentRunStartUnixMicro)
 }
 
 // TestSetFreshUUIDRetriesOnConflict ensures a conflict while updating the check status is retried
@@ -212,7 +218,8 @@ func TestSetFreshUUIDRetriesOnConflict(t *testing.T) {
 	kh := New(context.Background(), cl)
 
 	nn := types.NamespacedName{Namespace: check.Namespace, Name: check.Name}
-	require.NoError(t, kh.setFreshUUID(nn))
+	_, err := kh.setFreshUUID(nn, "test-run", time.Now())
+	require.NoError(t, err)
 	require.Equal(t, 2, updates)
 
 	fetched, err := kh.readCheck(nn)
@@ -220,7 +227,7 @@ func TestSetFreshUUIDRetriesOnConflict(t *testing.T) {
 	require.NotEmpty(t, fetched.CurrentUUID())
 }
 
-// TestStartCheckCreatesPodInCheckNamespace verifies StartCheck creates a pod in the same namespace as the check.
+// TestStartCheckCreatesPodInCheckNamespace verifies the namespace and timing metadata of new check pods.
 func TestStartCheckCreatesPodInCheckNamespace(t *testing.T) {
 	t.Parallel()
 	scheme := runtime.NewScheme()
@@ -244,7 +251,18 @@ func TestStartCheckCreatesPodInCheckNamespace(t *testing.T) {
 		},
 	}
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(check).WithStatusSubresource(check).Build()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				// A pod that reports immediately must already have a persisted start time.
+				pod := obj.(*corev1.Pod)
+				stored, err := khapi.GetCheck(ctx, c, client.ObjectKeyFromObject(check))
+				require.NoError(t, err)
+				require.NotZero(t, stored.Status.LastRunUnix)
+				require.Equal(t, stored.CurrentUUID(), pod.Labels[runUUIDLabel])
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
 	kh := New(context.Background(), cl)
 	kh.SetReportingURL("http://example.com")
 	kh.leaderMu.Lock()
@@ -258,6 +276,71 @@ func TestStartCheckCreatesPodInCheckNamespace(t *testing.T) {
 	require.NoError(t, cl.List(context.Background(), pods))
 	require.Len(t, pods.Items, 1)
 	require.Equal(t, check.Namespace, pods.Items[0].Namespace)
+}
+
+// TestPodCreationFailureRetriesOnConflict checks both outcomes of a competing status write.
+func TestPodCreationFailureRetriesOnConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "same run"},
+		{name: "replacement run", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, khapi.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			check := newStartGuardTestCheck("create-conflict")
+			previous := time.Now().Add(-time.Hour).Unix()
+			check.Status.LastRunUnix = previous
+			nn := client.ObjectKeyFromObject(check)
+			replacement := time.Unix(previous+1800, 123000000)
+			var kh *Kuberhealthy
+			conflicted := false
+
+			// Inject a conflict on the failure update, after the attempted start was persisted.
+			onUpdate := func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if conflicted || obj.(*khapi.HealthCheck).Status.FailureCount == 0 {
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				}
+				conflicted = true
+				if tc.replace {
+					active, err := khapi.GetCheck(ctx, c, nn)
+					require.NoError(t, err)
+					kh.ReleaseCheckStart(nn, active.CurrentUUID())
+					require.True(t, kh.tryStartCheck(nn, "replacement"))
+					active.SetCurrentUUID("replacement")
+					active.Status.CurrentRunStartUnixMicro = replacement.UnixMicro()
+					active.Status.LastRunUnix = replacement.Unix()
+					require.NoError(t, khapi.UpdateCheck(ctx, c, active))
+				}
+				return apierrors.NewConflict(khapi.GroupVersion.WithResource("healthchecks").GroupResource(), check.Name, errors.New("concurrent update"))
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+				WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: onUpdate}).Build()
+			kh = newLeaderForStartCheckTest(&toggleCreateClient{Client: cl, failCreates: true})
+			require.ErrorContains(t, kh.StartCheck(check), "failed to create check pod")
+			require.True(t, conflicted)
+
+			// A stale cleanup must preserve both the replacement status and its local guard.
+			stored, err := khapi.GetCheck(t.Context(), cl, nn)
+			require.NoError(t, err)
+			if tc.replace {
+				require.Equal(t, "replacement", stored.CurrentUUID())
+				require.Equal(t, replacement.UnixMicro(), stored.Status.CurrentRunStartUnixMicro)
+				require.Equal(t, replacement.Unix(), stored.Status.LastRunUnix)
+				require.Zero(t, stored.Status.FailureCount)
+				require.False(t, kh.tryStartCheck(nn, "next"))
+				return
+			}
+			require.Empty(t, stored.CurrentUUID())
+			require.Zero(t, stored.Status.CurrentRunStartUnixMicro)
+			require.Equal(t, previous, stored.Status.LastRunUnix)
+			require.Equal(t, 1, stored.Status.FailureCount)
+			require.True(t, kh.tryStartCheck(nn, "next"))
+		})
+	}
 }
 
 // TestStartCheckPodCreationFailureClearsRunState ensures that a pod creation failure marks the check as failed and
@@ -301,6 +384,7 @@ func TestStartCheckPodCreationFailureClearsRunState(t *testing.T) {
 	stored, getErr := khapi.GetCheck(context.Background(), client, namespacedName)
 	require.NoError(t, getErr)
 	require.Empty(t, stored.CurrentUUID())
+	require.Zero(t, stored.Status.LastRunUnix)
 	require.False(t, stored.Status.OK)
 	require.Len(t, stored.Status.Errors, 1)
 	require.Contains(t, stored.Status.Errors[0], "failed to create check pod")
@@ -355,10 +439,11 @@ func TestStartCheckCanRunAgainAfterRelease(t *testing.T) {
 
 	reported, err := kh.readCheck(namespacedName)
 	require.NoError(t, err)
-	reported.Status.CurrentUUID = ""
+	runUUID := reported.CurrentUUID()
+	reported.SetCurrentUUID("")
 	require.NoError(t, khapi.UpdateCheck(context.Background(), cl, reported))
 
-	kh.ReleaseCheckStart(namespacedName)
+	kh.ReleaseCheckStart(namespacedName, runUUID)
 
 	refreshed, err := kh.readCheck(namespacedName)
 	require.NoError(t, err)
@@ -369,9 +454,8 @@ func TestStartCheckCanRunAgainAfterRelease(t *testing.T) {
 	require.Len(t, pods.Items, 2)
 }
 
-// TestStartCheckLastRunFailureReleasesStartGuard verifies that a post-pod-create
-// status update failure cannot permanently block future starts.
-func TestStartCheckLastRunFailureReleasesStartGuard(t *testing.T) {
+// TestStartCheckStatusFailureReleasesStartGuard verifies a failed start update does not create a pod or block retries.
+func TestStartCheckStatusFailureReleasesStartGuard(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
@@ -380,23 +464,23 @@ func TestStartCheckLastRunFailureReleasesStartGuard(t *testing.T) {
 
 	check := newStartGuardTestCheck("last-run-failure")
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(check).WithStatusSubresource(check).Build()
-	client := &failingStatusUpdateClient{Client: baseClient, failStatusUpdateOn: 2}
+	client := &failingStatusUpdateClient{Client: baseClient, failStatusUpdateOn: 1}
 	kh := newLeaderForStartCheckTest(client)
 
 	err := kh.StartCheck(check)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "unable to set check start time")
-
+	require.Contains(t, err.Error(), "unable to record check start")
+	// A failed start write leaves the check and its pod list untouched.
 	nn := types.NamespacedName{Namespace: check.Namespace, Name: check.Name}
-	resetCheckCurrentUUID(t, baseClient, nn)
-
 	refreshed, getErr := khapi.GetCheck(context.Background(), client, nn)
 	require.NoError(t, getErr)
+	require.Empty(t, refreshed.CurrentUUID())
+	require.Zero(t, refreshed.Status.LastRunUnix)
 	require.NoError(t, kh.StartCheck(refreshed))
 
 	pods := &corev1.PodList{}
 	require.NoError(t, client.List(context.Background(), pods))
-	require.Len(t, pods.Items, 2)
+	require.Len(t, pods.Items, 1)
 }
 
 // TestStartCheckRefreshFailureReleasesStartGuard verifies that failing to refresh
@@ -410,7 +494,7 @@ func TestStartCheckRefreshFailureReleasesStartGuard(t *testing.T) {
 
 	check := newStartGuardTestCheck("refresh-failure")
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(check).WithStatusSubresource(check).Build()
-	client := &failingGetClient{Client: baseClient, failGetOn: 4}
+	client := &failingGetClient{Client: baseClient, failGetOn: 2}
 	kh := newLeaderForStartCheckTest(client)
 
 	err := kh.StartCheck(check)
