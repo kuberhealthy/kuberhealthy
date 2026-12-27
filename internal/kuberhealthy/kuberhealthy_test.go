@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kuberhealthy/kuberhealthy/v3/internal/envs"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -969,4 +971,101 @@ func TestWakeSchedulerRescansPendingTimer(t *testing.T) {
 		}
 		return fetched.CurrentUUID() != ""
 	}, 5*time.Second, 50*time.Millisecond)
+}
+
+// TestScheduleRetriesAfterRollbackUnavailable checks the next scheduler pass
+// after both short and prolonged status outages using a virtual clock.
+func TestScheduleRetriesAfterRollbackUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outage  int
+		replace bool
+	}{
+		{name: "one unavailable status write", outage: 1},
+		{name: "outage outlasts immediate retries", outage: retry.DefaultRetry.Steps + 1},
+		{name: "replacement during outage", outage: retry.DefaultRetry.Steps, replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkScheduleAfterOutage(t, tc.outage, tc.replace)
+			})
+		})
+	}
+}
+
+// checkScheduleAfterOutage injects failures only after the start has been persisted.
+func checkScheduleAfterOutage(t *testing.T, outage int, replace bool) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	check := newStartGuardTestCheck("rollback-unavailable")
+	previous := time.Now().Add(-time.Hour).Unix()
+	check.Status.LastRunUnix = previous
+	key := client.ObjectKeyFromObject(check)
+
+	// Allow the initial UUID write, then fail only rollback attempts.
+	attempts := 0
+	onUpdate := func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		status := obj.(*khapi.HealthCheck).Status
+		if status.FailureCount > 0 && status.CurrentUUID == "" {
+			attempts++
+			if attempts <= outage {
+				return apierrors.NewServiceUnavailable("status temporarily unavailable")
+			}
+		}
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: onUpdate}).Build()
+	pods := &toggleCreateClient{Client: cl, failCreates: true}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Use only the fake API inside the virtual clock.
+	kh := &Kuberhealthy{
+		Context: ctx, leaderContext: ctx, leaderRunning: true, CheckClient: pods,
+		checkStarting:      make(map[types.NamespacedName]string),
+		DefaultRunInterval: defaultRunInterval, DefaultCheckTimeout: defaultRunTimeout,
+		ReportingURL: "http://example.com",
+	}
+
+	// A longer outage must wake the scheduler after background recovery.
+	kh.scheduleChecks(ctx)
+	if replace {
+		// Replace the run before the delayed retry reads the status.
+		synctest.Wait()
+		active, err := khapi.GetCheck(ctx, cl, key)
+		require.NoError(t, err)
+		active.SetCurrentUUID("replacement")
+		require.NoError(t, khapi.UpdateCheck(ctx, cl, active))
+	}
+	if outage >= retry.DefaultRetry.Steps {
+		select {
+		case <-kh.wakeChan():
+		case <-time.After(10 * time.Second):
+			t.Fatal("rollback did not wake the scheduler")
+		}
+	}
+
+	stored, err := khapi.GetCheck(t.Context(), cl, key)
+	require.NoError(t, err)
+	if replace {
+		require.Equal(t, "replacement", stored.CurrentUUID())
+		require.Zero(t, stored.Status.FailureCount)
+		require.Equal(t, outage, attempts)
+		return
+	}
+	require.Equal(t, outage+1, attempts)
+	require.Empty(t, stored.CurrentUUID())
+	require.Zero(t, stored.Status.CurrentRunStartUnixMicro)
+	require.Equal(t, previous, stored.Status.LastRunUnix)
+	require.Equal(t, 1, stored.Status.FailureCount)
+
+	// Exercise the scheduler's UUID and interval gates before creating a new pod.
+	pods.failCreates = false
+	kh.scheduleChecks(ctx)
+	var created corev1.PodList
+	require.NoError(t, cl.List(t.Context(), &created))
+	require.Len(t, created.Items, 1)
 }

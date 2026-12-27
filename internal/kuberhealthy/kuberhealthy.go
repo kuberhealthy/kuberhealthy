@@ -19,6 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	dynamicinformer "k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/kubernetes"
@@ -854,11 +856,10 @@ func (kh *Kuberhealthy) failRunIfOverdue(checkName types.NamespacedName, uuid st
 }
 
 // recordPodCreationFailure records the error and restores the previous start time so the scheduler can retry.
-func (kh *Kuberhealthy) recordPodCreationFailure(checkName types.NamespacedName, runUUID string, previousRunUnix int64, creationErr error) error {
-	ctx := kh.controllerContext()
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+func (kh *Kuberhealthy) recordPodCreationFailure(ctx context.Context, checkName types.NamespacedName, runUUID string, previousRunUnix int64, creationErr error) error {
+	rollback := func() error {
 		// A report, stop, or replacement run may have won the status update.
-		check, err := kh.readCheck(checkName)
+		check, err := khapi.GetCheck(ctx, kh.CheckClient, checkName)
 		if err != nil {
 			return err
 		}
@@ -875,7 +876,45 @@ func (kh *Kuberhealthy) recordPodCreationFailure(checkName types.NamespacedName,
 		check.Status.ConsecutiveFailures++
 		check.Status.LastFailureUnix = time.Now().Unix()
 		return khapi.UpdateCheck(ctx, kh.CheckClient, check)
+	}
+
+	// Recover short outages before returning to the scheduler. Keep longer
+	// outages off the scheduling loop while this leader is still responsible.
+	err := retry.OnError(retry.DefaultRetry, retryableRollbackError, rollback)
+	if err != nil && retryableRollbackError(err) {
+		go kh.retryPodRollback(ctx, checkName, rollback)
+	}
+	return err
+}
+
+// retryableRollbackError excludes permanent errors such as invalid status or denied access.
+func retryableRollbackError(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsInternalError(err) ||
+		utilnet.IsTimeout(err) || utilnet.IsConnectionReset(err) ||
+		utilnet.IsConnectionRefused(err) || utilnet.IsProbableEOF(err)
+}
+
+// retryPodRollback retries the same UUID-guarded update until recovery or leadership loss.
+func (kh *Kuberhealthy) retryPodRollback(ctx context.Context, name types.NamespacedName, rollback func() error) {
+	backoff := wait.Backoff{Duration: time.Second, Factor: 2, Steps: 5, Cap: 30 * time.Second, Jitter: 0.1}
+	err := backoff.DelayFunc().Until(ctx, false, true, func(context.Context) (bool, error) {
+		err := rollback()
+		if err != nil && retryableRollbackError(err) {
+			return false, nil
+		}
+		return true, err
 	})
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Errorf("start check: rollback for %s failed: %v", name, err)
+		}
+		return
+	}
+
+	// The scheduler may have gone to sleep while the UUID was still set.
+	kh.WakeScheduler()
 }
 
 // checkTimeoutDuration returns the runtime limit for the provided check, defaulting when unset.
@@ -994,7 +1033,7 @@ func (kh *Kuberhealthy) StartCheck(healthCheck *khapi.HealthCheck) error {
 			kh.Recorder.Event(healthCheck, corev1.EventTypeWarning, "PodCreateFailed", fmt.Sprintf("failed to create pod: %v", err))
 		}
 		creationErr := fmt.Errorf("failed to create check pod: %w", err)
-		statusErr := kh.recordPodCreationFailure(checkName, runUUID, previousRunUnix, creationErr)
+		statusErr := kh.recordPodCreationFailure(ctx, checkName, runUUID, previousRunUnix, creationErr)
 		if statusErr != nil {
 			log.Errorf("start check: failed to persist pod creation failure for %s/%s: %v", healthCheck.Namespace, healthCheck.Name, statusErr)
 		}

@@ -29,7 +29,9 @@ Four primary flows starting in `cmd/kuberhealthy`:
    It then creates a `Pod` derived from the check's embedded `PodSpec` with
    identifying labels and run metadata. If pod creation fails, a single status
    update records the failure, clears the UUID, and restores the previous
-   scheduler timestamp. Conflict retries first verify that the run still owns the UUID.
+   scheduler timestamp. Each retry checks that the UUID still matches.
+   After repeated transient API errors, the leader continues retrying with
+   increasing delays in the background and wakes the scheduler on recovery.
 3. The controller monitors the pod lifecycle. It enforces timeouts with a small
    grace period and records Kubernetes events that describe failures.
 4. Once a pod exits successfully, the controller waits for a report from the pod
