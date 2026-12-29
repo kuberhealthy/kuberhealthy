@@ -630,7 +630,9 @@ var (
 
 // prometheusMetricsHandler is a handler for all prometheus metrics requests
 func prometheusMetricsHandler(w http.ResponseWriter, r *http.Request) error {
-	state := getCurrentState(r.Context(), []string{})
+	ctx, cancel := stateListContext(r)
+	defer cancel()
+	state := getCurrentState(ctx, []string{})
 
 	m := metrics.GenerateMetrics(state, GlobalConfig.PromMetricsConfig)
 	// write summarized health check results back to caller
@@ -687,7 +689,9 @@ func healthCheckHandler(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// fetch the current status from our healthcheck resources
-	state := getCurrentState(r.Context(), namespaces)
+	ctx, cancel := stateListContext(r)
+	defer cancel()
+	state := getCurrentState(ctx, namespaces)
 
 	// write summarized health check results back to caller
 	err = state.WriteHTTPStatusResponse(w)
@@ -861,6 +865,17 @@ func checkReportHandler(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// stateListTimeout caps how long /metrics and /json wait on the HealthCheck list.
+var stateListTimeout = 30 * time.Second
+
+// stateListContext returns the context for the HealthCheck list behind /metrics and /json. It keeps
+// the request's values but not its cancellation: net/http cancels the request context when the
+// client half-closes its write side, and such a client can still read the response. The timeout
+// keeps a stalled API server from leaving these requests blocked and piling up.
+func stateListContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), stateListTimeout)
+}
+
 // getCurrentState fetches the current state of all checks from requested namespaces
 // their CRD objects and returns the summary as a health.State. Without a requested namespace,
 // this will return the state of ALL found checks.
@@ -871,8 +886,8 @@ func getCurrentState(ctx context.Context, namespaces []string) health.State {
 
 // getCurrentState fetches the current state of all checks from the requested namespaces
 // their CRD objects and returns the summary as a health.State.
-// Failures to fetch CRD state return an error. The list is bound to ctx, so a caller that
-// gives up (a probe or scrape timing out) doesn't leave the request blocked on the API server.
+// Failures to fetch CRD state return an error. The list is bound to ctx, so callers can cap how
+// long a stalled API server keeps the request blocked.
 func getCurrentStatusForNamespaces(ctx context.Context, namespaces []string) health.State {
 	state := health.NewState()
 	if Globals.khClient == nil {
