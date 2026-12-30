@@ -15,6 +15,7 @@ import (
 // last run time is unknown.
 type CheckDetail struct {
 	khapi.HealthCheckStatus
+	Name               string            `json:"-"`
 	NextRunUnix        int64             `json:"nextRunUnix,omitempty"`
 	PodName            string            `json:"podName,omitempty"`
 	TimeoutSeconds     int64             `json:"timeoutSeconds,omitempty"`

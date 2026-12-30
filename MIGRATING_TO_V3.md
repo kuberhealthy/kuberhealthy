@@ -252,6 +252,19 @@ kubectl edit -n kuberhealthy configmap kuberhealthy
 - `KH_CHECK_REPORT_URL` should contain the base URL only.
 - Do not include `/check` in that value.
 
+### Keep v2 metric selectors working
+
+- V2 set the `check` label on per-check metrics to `<namespace>/<name>`.
+- V3 sets it to `<name>` and puts the namespace in its own `namespace` label.
+- Dashboards, alerts and SLOs that select on `check="<namespace>/<name>"` stop matching after the switch.
+- To keep them working, set `KH_PROM_NAMESPACED_CHECK_LABEL=true`. The `check` label then uses the V2 format, and the `namespace` label stays.
+- With the Helm chart:
+
+```sh
+helm upgrade --install kuberhealthy deploy/helm/kuberhealthy -n kuberhealthy \
+  --set-string deployment.env.KH_PROM_NAMESPACED_CHECK_LABEL=true
+```
+
 ## Endpoint changes
 
 ### Status
@@ -375,6 +388,7 @@ kubectl delete crd khstates.comcast.github.io
 - Update old Go client imports to the V3 path.
 - Update old install commands and old Helm repo usage.
 - If you use Prometheus Operator, apply `deploy/serviceMonitor.yaml`.
+- Update metric selectors on `check="<namespace>/<name>"`, or set `KH_PROM_NAMESPACED_CHECK_LABEL=true` to keep them.
 
 ## Common mistakes
 

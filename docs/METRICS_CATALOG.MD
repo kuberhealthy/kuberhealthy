@@ -4,7 +4,7 @@ Prometheus metrics exported by Kuberhealthy v3. Metric names and labels are stab
 
 ## Common labels
 
-- `check`: HealthCheck name.
+- `check`: HealthCheck name. Set `KH_PROM_NAMESPACED_CHECK_LABEL=true` to emit `<namespace>/<name>` instead, the format Kuberhealthy v2 used.
 - `namespace`: HealthCheck namespace.
 - `status`: label value is `1` for OK, `0` for failure (only on `kuberhealthy_check`). The metric value mirrors the status label value.
 - `error`: Serialized error string (optional; suppressed when `KH_PROM_SUPPRESS_ERROR_LABEL=true`).
