@@ -886,3 +886,338 @@ func TestWakeSchedulerRescansPendingTimer(t *testing.T) {
 		return fetched.CurrentUUID() != ""
 	}, 5*time.Second, 50*time.Millisecond)
 }
+
+func TestScheduleChecksSingleRunRunsOnceAndDoesNotReschedule(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	singleCheck := newStartGuardTestCheck("single-run-once")
+	singleCheck.Spec.SingleRun = true
+	singleCheck.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+
+	failedSingle := newStartGuardTestCheck("single-run-failed")
+	failedSingle.Spec.SingleRun = true
+	failedSingle.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+	failedSingle.Status.FailureCount = 1
+	failedSingle.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+	failedSingle.Status.LastFailureUnix = time.Now().Add(-time.Hour).Unix()
+
+	periodicCheck := newStartGuardTestCheck("periodic-check")
+	periodicCheck.Spec.RunInterval = &metav1.Duration{Duration: time.Second}
+	periodicCheck.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(singleCheck, failedSingle, periodicCheck).WithStatusSubresource(singleCheck, failedSingle, periodicCheck).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+
+	fetchedSingle := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-once", Namespace: "default"}, fetchedSingle))
+	require.NotEmpty(t, fetchedSingle.CurrentUUID())
+	require.NotZero(t, fetchedSingle.Status.LastRunUnix)
+
+	fetchedFailedSingle := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-failed", Namespace: "default"}, fetchedFailedSingle))
+	require.Empty(t, fetchedFailedSingle.CurrentUUID())
+
+	fetchedPeriodic := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "periodic-check", Namespace: "default"}, fetchedPeriodic))
+	require.NotEmpty(t, fetchedPeriodic.CurrentUUID())
+
+	// Simulate the single-run check completing well before the next runInterval elapses.
+	fetchedSingle.Status.CurrentUUID = ""
+	fetchedSingle.Status.SuccessCount = 1
+	fetchedSingle.Status.LastOKUnix = time.Now().Add(-time.Hour).Unix()
+	fetchedSingle.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+	require.NoError(t, cl.Status().Update(context.Background(), fetchedSingle))
+	kh.finishStartCheck(types.NamespacedName{Name: "single-run-once", Namespace: "default"})
+
+	podsBefore := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), podsBefore))
+	require.Len(t, podsBefore.Items, 2)
+
+	kh.scheduleChecks(context.Background())
+
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-once", Namespace: "default"}, fetchedSingle))
+	require.Empty(t, fetchedSingle.CurrentUUID(), "completed singleRunOnly check must not be rescheduled")
+
+	podsAfter := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), podsAfter))
+	require.Len(t, podsAfter.Items, 2)
+}
+
+func TestHandleCreateSkipsAlreadyRunSingleRunCheckOnLeaderRestart(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	alreadyRan := newStartGuardTestCheck("single-run-finished")
+	alreadyRan.Spec.SingleRun = true
+	alreadyRan.Status.LastRunUnix = time.Now().Add(-time.Hour).Unix()
+	alreadyRan.Status.SuccessCount = 1
+
+	neverRan := newStartGuardTestCheck("single-run-fresh")
+	neverRan.Spec.SingleRun = true
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alreadyRan, neverRan).WithStatusSubresource(alreadyRan, neverRan).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.handleCreate(context.Background(), alreadyRan.DeepCopy())
+
+	fetchedAlready := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-finished", Namespace: "default"}, fetchedAlready))
+	require.Empty(t, fetchedAlready.CurrentUUID(), "already-executed singleRunOnly check must not restart on leader failover")
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Empty(t, pods.Items)
+
+	kh.handleCreate(context.Background(), neverRan.DeepCopy())
+
+	fetchedFresh := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "single-run-fresh", Namespace: "default"}, fetchedFresh))
+	require.NotEmpty(t, fetchedFresh.CurrentUUID())
+
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+}
+
+func TestHandleCreateSkipsStalePreRunSnapshotAfterSingleRunCompletion(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-stale-add")
+	check.Spec.SingleRun = true
+	check.Finalizers = []string{khCheckFinalizer}
+	preRunSnapshot := check.DeepCopy()
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	// Run and complete the check via scheduleChecks before the queued informer Add arrives.
+	kh.scheduleChecks(context.Background())
+
+	nn := types.NamespacedName{Name: "single-run-stale-add", Namespace: "default"}
+	stored := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, stored))
+	require.NotEmpty(t, stored.CurrentUUID())
+
+	stored.Status.CurrentUUID = ""
+	stored.Status.SuccessCount = 1
+	stored.Status.LastOKUnix = time.Now().Unix()
+	require.NoError(t, cl.Status().Update(context.Background(), stored))
+	kh.finishStartCheck(nn)
+
+	// Replaying the pre-run Add snapshot must check persisted status when claiming the UUID.
+	kh.handleCreate(context.Background(), preRunSnapshot)
+
+	require.NoError(t, cl.Get(context.Background(), nn, stored))
+	require.Empty(t, stored.CurrentUUID(), "stale pre-run Add must not assign a second UUID after completion")
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+}
+
+func TestClaimCheckUUIDConflictRetryStopsWhenSingleRunExecuted(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-conflict")
+	check.Spec.SingleRun = true
+
+	updates := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				updates++
+				if updates == 1 {
+					// Simulate another writer persisting a completed run before returning a conflict.
+					stored := &khapi.HealthCheck{}
+					nn := types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}
+					if err := c.Get(ctx, nn, stored); err == nil {
+						stored.Status.LastRunUnix = time.Now().Unix()
+						stored.Status.SuccessCount = 1
+						_ = c.SubResource(subResourceName).Update(ctx, stored)
+					}
+					return apierrors.NewConflict(schema.GroupResource{Group: khapi.GroupVersion.Group, Resource: "healthchecks"}, obj.GetName(), errors.New("object was modified"))
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := New(context.Background(), cl)
+
+	nn := types.NamespacedName{Namespace: check.Namespace, Name: check.Name}
+	err := kh.claimCheckUUID(nn, true)
+	require.ErrorIs(t, err, errSingleRunAlreadyExecuted)
+	require.Equal(t, 1, updates)
+
+	fetched, err := kh.readCheck(nn)
+	require.NoError(t, err)
+	require.Empty(t, fetched.CurrentUUID())
+}
+
+func TestScheduleChecksSingleRunRetriesAfterPodCreateRejection(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-429-retry")
+	check.Spec.SingleRun = true
+
+	podCreates := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					podCreates++
+					if podCreates == 1 {
+						return apierrors.NewTooManyRequests("rate limited", 1)
+					}
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	afterRejection := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterRejection))
+	require.Empty(t, afterRejection.CurrentUUID())
+	require.Zero(t, afterRejection.Status.LastRunUnix)
+	require.Equal(t, 1, afterRejection.Status.FailureCount)
+	require.NotZero(t, afterRejection.Status.LastFailureUnix)
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Empty(t, pods.Items)
+
+	// The next scheduler pass must retry and create the first pod.
+	kh.scheduleChecks(context.Background())
+
+	afterRetry := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterRetry))
+	require.NotEmpty(t, afterRetry.CurrentUUID())
+	require.NotZero(t, afterRetry.Status.LastRunUnix)
+
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+}
+
+func TestScheduleChecksSingleRunAdoptsPersistedPodOnCreateTimeout(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-create-timeout")
+	check.Spec.SingleRun = true
+
+	createCalls := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					createCalls++
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("request timed out after persisting pod", 1)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	afterTimeout := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, afterTimeout))
+	require.NotEmpty(t, afterTimeout.CurrentUUID(), "persisted pod run claim must be preserved after create timeout")
+	require.NotZero(t, afterTimeout.Status.LastRunUnix)
+	firstUUID := afterTimeout.CurrentUUID()
+
+	pods := &corev1.PodList{}
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+	firstPodName := pods.Items[0].Name
+
+	// Subsequent scheduler passes must not create a second pod.
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+	require.NoError(t, cl.Get(context.Background(), nn, afterTimeout))
+	require.Equal(t, firstUUID, afterTimeout.CurrentUUID())
+	require.NoError(t, cl.List(context.Background(), pods))
+	require.Len(t, pods.Items, 1)
+	require.Equal(t, firstPodName, pods.Items[0].Name)
+}
+
+func TestScheduleChecksSingleRunReconcilesPendingClaimAfterUncertainCreate(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, khapi.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	check := newStartGuardTestCheck("single-run-uncertain-reconcile")
+	check.Spec.SingleRun = true
+
+	createCalls := 0
+	failLookup := true
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(check).WithStatusSubresource(check).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod {
+					createCalls++
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("request timed out after persisting pod", 1)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod && failLookup {
+					return apierrors.NewServerTimeout(corev1.Resource("pods"), "get", 1)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	kh := newLeaderForStartCheckTest(cl)
+
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls)
+
+	nn := types.NamespacedName{Name: check.Name, Namespace: check.Namespace}
+	pending := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, pending))
+	require.NotEmpty(t, pending.CurrentUUID(), "uncertain create must preserve UUID claim")
+	require.Zero(t, pending.Status.LastRunUnix)
+	firstUUID := pending.CurrentUUID()
+
+	failLookup = false
+	kh.scheduleChecks(context.Background())
+	require.Equal(t, 1, createCalls, "reconciling existing pod by kh-run-uuid must not create a second pod")
+
+	reconciled := &khapi.HealthCheck{}
+	require.NoError(t, cl.Get(context.Background(), nn, reconciled))
+	require.Equal(t, firstUUID, reconciled.CurrentUUID())
+	require.NotZero(t, reconciled.Status.LastRunUnix)
+}
