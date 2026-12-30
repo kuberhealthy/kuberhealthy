@@ -216,6 +216,12 @@ Users usually read them, not set them.
 - Type: `string`
 - Meaning: UUID for the current or most recent run
 
+### `status.currentRunStartUnixMicro`
+
+The controller stores the active run’s start time in Unix microseconds alongside
+its UUID and clears it when the run ends. Pod reports for older resources fall
+back to the whole-second timestamp in `status.lastRunUnix`.
+
 ### `status.lastRunUnix`
 
 - Type: `int64`
