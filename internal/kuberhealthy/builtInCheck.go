@@ -163,6 +163,9 @@ func (kh *Kuberhealthy) applyBuiltInResult(checkName types.NamespacedName, uuid 
 		return err
 	}
 
+	// record the completed run duration in the cumulative per-check histogram
+	kh.RecordCheckExecutionDuration(check.Namespace, check.Name, duration)
+
 	// Dropped results must not emit a misleading successful report event.
 	kh.recordBuiltInEvent(check, probeErr)
 	return nil

@@ -3,6 +3,7 @@ package metrics
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,5 +86,46 @@ func TestGenerateMetricsGolden(t *testing.T) {
 
 	if string(expected) != output {
 		t.Fatalf("metrics output did not match golden file")
+	}
+}
+
+// TestGenerateMetricsCheckExecutionHistogram verifies cumulative per-check histogram output.
+func TestGenerateMetricsCheckExecutionHistogram(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	state := health.NewState()
+	buckets := make([]uint64, len(health.CheckExecutionDurationBuckets))
+	for i, upper := range health.CheckExecutionDurationBuckets {
+		if 1.2 <= upper {
+			buckets[i]++
+		}
+		if 4.5 <= upper {
+			buckets[i]++
+		}
+	}
+	state.Controller.CheckExecutionDurations = []health.DurationHistogram{
+		{
+			Namespace:    "kuberhealthy",
+			Check:        "pod-scheduling",
+			BucketCounts: buckets,
+			Count:        2,
+			Sum:          5.7,
+		},
+	}
+
+	output := GenerateMetricsWithTime(state, PromMetricsConfig{}, now)
+
+	expectedLines := []string{
+		"# TYPE kuberhealthy_check_execution_duration_seconds histogram",
+		`kuberhealthy_check_execution_duration_seconds_bucket{check="pod-scheduling",le="1",namespace="kuberhealthy"} 0`,
+		`kuberhealthy_check_execution_duration_seconds_bucket{check="pod-scheduling",le="1.5",namespace="kuberhealthy"} 1`,
+		`kuberhealthy_check_execution_duration_seconds_bucket{check="pod-scheduling",le="5",namespace="kuberhealthy"} 2`,
+		`kuberhealthy_check_execution_duration_seconds_bucket{check="pod-scheduling",le="+Inf",namespace="kuberhealthy"} 2`,
+		`kuberhealthy_check_execution_duration_seconds_sum{check="pod-scheduling",namespace="kuberhealthy"} 5.700000`,
+		`kuberhealthy_check_execution_duration_seconds_count{check="pod-scheduling",namespace="kuberhealthy"} 2`,
+	}
+	for _, want := range expectedLines {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected metrics output to contain %q, got:\n%s", want, output)
+		}
 	}
 }

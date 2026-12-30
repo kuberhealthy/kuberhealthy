@@ -342,6 +342,29 @@ func GenerateMetricsWithTime(state health.State, config PromMetricsConfig, now t
 	output.WriteString(fmt.Sprintf("kuberhealthy_check_run_duration_seconds_sum %f\n", histogramSum))
 	output.WriteString(fmt.Sprintf("kuberhealthy_check_run_duration_seconds_count %d\n", histogramCount))
 
+	// Emit cumulative per-check execution duration histogram when completed runs have been observed.
+	if len(state.Controller.CheckExecutionDurations) > 0 {
+		output.WriteString("# HELP kuberhealthy_check_execution_duration_seconds Cumulative distribution of completed check execution durations in seconds\n")
+		output.WriteString("# TYPE kuberhealthy_check_execution_duration_seconds histogram\n")
+		for _, hist := range state.Controller.CheckExecutionDurations {
+			baseLabels := baseCheckLabels(hist.Check, hist.Namespace)
+			for i, upperBound := range health.CheckExecutionDurationBuckets {
+				var bucketCount uint64
+				if i < len(hist.BucketCounts) {
+					bucketCount = hist.BucketCounts[i]
+				}
+				bucketLabels := copyLabels(baseLabels)
+				bucketLabels["le"] = fmt.Sprintf("%g", upperBound)
+				output.WriteString(fmt.Sprintf("%s %d\n", formatMetricLine("kuberhealthy_check_execution_duration_seconds_bucket", bucketLabels), bucketCount))
+			}
+			infCheckLabels := copyLabels(baseLabels)
+			infCheckLabels["le"] = "+Inf"
+			output.WriteString(fmt.Sprintf("%s %d\n", formatMetricLine("kuberhealthy_check_execution_duration_seconds_bucket", infCheckLabels), hist.Count))
+			output.WriteString(fmt.Sprintf("%s %f\n", formatMetricLine("kuberhealthy_check_execution_duration_seconds_sum", baseLabels), hist.Sum))
+			output.WriteString(fmt.Sprintf("%s %d\n", formatMetricLine("kuberhealthy_check_execution_duration_seconds_count", baseLabels), hist.Count))
+		}
+	}
+
 	return output.String()
 }
 
