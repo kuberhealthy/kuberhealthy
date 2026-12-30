@@ -27,7 +27,7 @@ paths:
                 type: string
                 example: OK
         '503':
-          description: Dependencies unavailable
+          description: Kubernetes client not initialized
   /json:
     get:
       summary: Get current status of all checks

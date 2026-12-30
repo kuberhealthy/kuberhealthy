@@ -641,19 +641,16 @@ func prometheusMetricsHandler(w http.ResponseWriter, _ *http.Request) error {
 	return err
 }
 
-// healthzHandler performs basic checks and writes OK when Kuberhealthy is healthy.
+// healthzHandler writes OK when the Kuberhealthy process is up. It backs the liveness and readiness
+// probes, so it must not call the Kubernetes API: an API server outage would otherwise fail every
+// replica's probes at once and restart Kuberhealthy exactly when its checks are needed.
 func healthzHandler(w http.ResponseWriter, _ *http.Request) error {
 	if Globals.kubeClient == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return fmt.Errorf("kubernetes client not initialized")
 	}
-	_, err := Globals.kubeClient.Discovery().ServerVersion()
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return fmt.Errorf("kubernetes API unavailable: %w", err)
-	}
 	w.WriteHeader(http.StatusOK)
-	_, err = io.WriteString(w, "OK")
+	_, err := io.WriteString(w, "OK")
 	return err
 }
 
