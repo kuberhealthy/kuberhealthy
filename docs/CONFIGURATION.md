@@ -1,34 +1,9 @@
-## Kuberhealthy Configmap 
+# Configuration
 
-Kuberhealthy uses a [configmap](https://kubernetes.io/docs/concepts/configuration/configmap/) for configuration parameters.  This configmap is monitored for changes by Kuberhealthy.  Upon a settings change being seen, all checks will be gracefully stopped and reloaded.  For check-specific configuration, options are stored in the relevant `khcheck` resource (`kubectl get khchecks`).
+Kuberhealthy v3 configures the controller through environment variables. For a released controller image, open `docs/FLAGS.md` at the Git tag that matches your running image tag to find supported variables and their defaults. For example, Helm chart 1.2.1 defaults to app version `v3.0.5`. See the [v3.0.5 environment variable reference](https://github.com/kuberhealthy/kuberhealthy/blob/v3.0.5/docs/FLAGS.md) for that version.
 
-The configuration file is mounted at `/etc/config'
+See the [environment variable reference on `main`](https://github.com/kuberhealthy/kuberhealthy/blob/main/docs/FLAGS.md) for current development.
 
+For Helm installations, set controller environment variables under `deployment.env` in your values file. See the [Helm chart settings](https://github.com/kuberhealthy/kuberhealthy-helm#common-settings).
 
-#### Example Configmap
-
-The following configmap contains all configurable options.  If a configuration parameter is not needed, simply leave it blank or remove it from the configmap.
-
-```
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: kuberhealthy
-data:
-  kuberhealthy.yaml: |-
-    listenAddress: ":8080" # The port for kuberhealthy to listen on for web requests
-    enableForceMaster: false # Set to true to enable local testing, forced master mode
-    logLevel: "debug" # Log level to be used
-    influxUsername: "" # Username for the InfluxDB instance
-    influxPassword: "" # Password for the InfluxDB instance
-    influxURL: "" # Address for the InfluxDB instance
-    influxDB: "http://localhost:8086" # Name of the InfluxDB database
-    enableInflux: false # Set to true to enable metric forwarding to Infux DB
-    maxKHJobAge: 15m # Maximum age of the khjob resource before being reaped. Valid time units: "ns", "us" (or "µs"), "ms", "s", "m", "h"
-    maxCheckPodAge: 72h # Maximum age of khcheck/khjob pods before being reaped. Valid time units: "ns", "us" (or "µs"), "ms", "s", "m", "h"
-    maxCompletedPodCount: 4 # Maximum number of khcheck/khjob pods in Completed state before being reaped. If not set or set to 0, no completed khjob/khcheck pod will remain.
-    maxErrorPodCount: 4 # Maximum number of khcheck/khjob pods in Error state before being reaped. If not set or set to 0, no completed khjob/khcheck pod will remain.
-    promMetricsConfig:
-      suppressErrorLabel: false  # do we want to suppress error label in metrics output
-      errorLabelMaxLength: 0     # if not suppressing and >0, bound the error label value length to a number of bytes, <=0 is unlimited
-```
+Define individual checks in `HealthCheck` resources. See the [check creation guide](https://github.com/kuberhealthy/kuberhealthy/blob/main/docs/CHECK_CREATION.md) for check settings and checker pod environment variables.
